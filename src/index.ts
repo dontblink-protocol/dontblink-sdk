@@ -8,7 +8,18 @@
 // 替用户签名会突然多出一个「你得信我们不乱来」的环节。
 
 import { getAddress, type Address, type Hash, type PublicClient, type WalletClient } from 'viem'
-import { CHAIN_ID, PORTAL, portalAbi, predictToken, mineVanitySalt, verifyOnChain, VANITY_SUFFIX, type LaunchParams } from './core.js'
+import {
+  CHAIN_ID,
+  PORTAL,
+  portalAbi,
+  predictToken,
+  mineVanitySalt,
+  verifyOnChain,
+  isBytes32Hex,
+  robinhoodChain,
+  VANITY_SUFFIX,
+  type LaunchParams,
+} from './core.js'
 
 export * from './core.js'
 export * from './params.js'
@@ -27,7 +38,7 @@ export type LaunchResult = {
 }
 
 export type LaunchOptions = {
-  /** 自己指定盐则不挖。 */
+  /** 自己指定盐则不挖。必须是 32 字节 hex（`0x` + 64 位），空串或长度不对直接拒绝。 */
   salt?: Hash
   /** 靓号后缀，默认 `dbdb`。每多一位期望次数乘 16。 */
   vanitySuffix?: string
@@ -55,17 +66,20 @@ export type LaunchOptions = {
  * ```ts
  * import { createPublicClient, createWalletClient, http } from 'viem'
  * import { privateKeyToAccount } from 'viem/accounts'
- * import { launch, instantParams } from '@dontblink/sdk'
+ * import { launch, instantParams, robinhoodChain } from '@dontblink/sdk'
  *
  * const account = privateKeyToAccount(process.env.PK as `0x${string}`)
- * const publicClient = createPublicClient({ transport: http(RPC) })
- * const walletClient = createWalletClient({ account, transport: http(RPC) })
+ * const publicClient = createPublicClient({ chain: robinhoodChain, transport: http(RPC) })
+ * const walletClient = createWalletClient({ account, chain: robinhoodChain, transport: http(RPC) })
  *
  * const { token, pool } = await launch({
  *   publicClient, walletClient,
  *   params: instantParams({ name: 'My Token', symbol: 'MTK' }),
  * })
  * ```
+ *
+ * client 没设 `chain` 时，模拟与签名会显式带上 {@link robinhoodChain}；设了别的链（`chain.id !== 4663`）
+ * 则在任何 RPC 之前拒绝 —— 否则本地私钥账户会按 `client.chain.id` 签出另一条链的交易。
  */
 export async function launch(args: {
   publicClient: PublicClient
@@ -81,13 +95,29 @@ export async function launch(args: {
   if (!account) throw new Error('walletClient has no account — pass one when you create it')
   const creator = getAddress(account.address)
 
-  // 0) 入口校验：版本、费用上限的类型、两个客户端都在 Robinhood Chain 上 —— 全在挖盐和签名之前。
+  // 0) 入口校验：版本、费用上限与盐的形状、两个客户端都在 Robinhood Chain 上 —— 全在挖盐和签名之前。
   //    地址推导（TOKEN_IMPL_V1）和下面的检查都只对 version 1 成立。
   if (params.version !== 1) {
     throw new Error(`params.version must be 1, got ${params.version} — this SDK only builds version-1 launches`)
   }
   if (o.maxLaunchFee !== undefined && (typeof o.maxLaunchFee !== 'bigint' || o.maxLaunchFee < 0n)) {
     throw new Error('maxLaunchFee must be a non-negative bigint in wei (e.g. parseEther("0.01"))')
+  }
+  if (o.salt !== undefined && !isBytes32Hex(o.salt)) {
+    const got = typeof o.salt === 'string' ? JSON.stringify(o.salt) : `${typeof o.salt} ${String(o.salt)}`
+    throw new Error(
+      `options.salt must be a 32-byte hex string (0x followed by 64 hex characters), got ${got} — omit it to mine one`,
+    )
+  }
+  // client 上配置的链先同步核一遍（不花一次 RPC）：viem 签名时按 client.chain.id 定 chainId，
+  // 配错了链而 transport 指着 4663 时，下面的 getChainId() 会放行，签出来的却是另一条链的交易。
+  for (const [label, client] of [['publicClient', publicClient], ['walletClient', walletClient]] as const) {
+    if (client.chain && client.chain.id !== CHAIN_ID) {
+      throw new Error(
+        `wrong chain: ${label}.chain is ${client.chain.id} — dontblink launches only on Robinhood Chain (${CHAIN_ID}). ` +
+          `Create the client with chain: robinhoodChain.`,
+      )
+    }
   }
   const [publicChainId, walletChainId] = await Promise.all([publicClient.getChainId(), walletClient.getChainId()])
   if (publicChainId !== CHAIN_ID || walletChainId !== CHAIN_ID) {
@@ -96,12 +126,15 @@ export async function launch(args: {
         `dontblink launches only on Robinhood Chain (${CHAIN_ID})`,
     )
   }
+  // 模拟和签名都显式带上链：JSON-RPC / 浏览器钱包账户在 client 没有 chain 时，viem 的 writeContract
+  // 会直接抛 ChainNotFoundError。上面已经保证这三者的 id 都是 4663。
+  const chain = walletClient.chain ?? publicClient.chain ?? robinhoodChain
 
   // 1) 盐
   let salt = o.salt
   let vanity = false
   let predicted: Address
-  if (salt) {
+  if (salt !== undefined) {
     predicted = predictToken(creator, salt)
   } else {
     say(`Mining a …${o.vanitySuffix ?? VANITY_SUFFIX} address`)
@@ -146,6 +179,7 @@ export async function launch(args: {
     args: [params, salt],
     account: creator,
     value,
+    chain,
   })
   const [token, pool] = result as unknown as [Address, Address]
   // 模拟出来的币必须就是上面推导（并在链上核过）的地址 —— 对不上就不签。
@@ -155,7 +189,7 @@ export async function launch(args: {
 
   // 5) 签名 + 广播 —— 用**你的**钱包
   say('Signing')
-  const txHash = await walletClient.writeContract({ ...request, account })
+  const txHash = await walletClient.writeContract({ ...request, account, chain })
   say('Waiting for confirmation')
   const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash })
   // 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。

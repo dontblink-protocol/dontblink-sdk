@@ -7,9 +7,30 @@
 // **`mode` 由构造器决定，永远写在 `...i` 之后。** 输入里带的 mode（比如把
 // `instantParams(...)` 的结果整个展开进 `curveParams`）不会再把模式悄悄改掉 ——
 // 用哪个构造器，发的就是哪种模式。
+//
+// **值为 `undefined` 的键等于没传。** `{ bio: undefined, referrer: undefined, version: undefined }`
+// 和 `{}` 得到完全相同的参数 —— 展开之前先把它们滤掉，否则 `...i` 会拿 `undefined`
+// 盖掉默认值（`referrer` 变成 undefined、`version` 丢失）。
 
-import { Mode, POOL_FEE, START_TICK_MAGNITUDE, ZERO, type LaunchParams } from './core.js'
+import {
+  MAX_TICK_MAGNITUDE,
+  Mode,
+  POOL_FEE,
+  START_TICK_MAGNITUDE,
+  ZERO,
+  tickSpacingOf,
+  type LaunchParams,
+} from './core.js'
 import type { Address } from 'viem'
+
+/**
+ * 返回一个去掉了所有「值为 `undefined`」的自有属性的浅拷贝。
+ *
+ * 可选字段显式写成 `undefined`（比如表单里没填的项）时，用它保证效果与「没传这个键」一致。
+ */
+export function stripUndefined<T extends object>(obj: T): T {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T
+}
 
 /** 每个模式都要的那几样。 */
 export type BaseInput = {
@@ -42,7 +63,9 @@ function base(i: BaseInput): Pick<LaunchParams, 'name' | 'symbol' | 'imageURI' |
  * Classic / 即时建池。全部供应单边铺进 Uniswap V3 池，发行方 0 持仓、0 成本。
  * LP 仓位直接铸进 LpLock —— 本金在字节码层面撤不出来。
  */
-export function instantParams(i: BaseInput & Partial<LaunchParams>): LaunchParams {
+export function instantParams(input: BaseInput & Partial<LaunchParams>): LaunchParams {
+  // 先滤掉 undefined，再拿去填默认值和展开 —— curve / queue / stock 构造器都经过这里。
+  const i = stripUndefined(input)
   return {
     version: 1,
     quote: ZERO,
@@ -70,7 +93,7 @@ export function instantParams(i: BaseInput & Partial<LaunchParams>): LaunchParam
  */
 export function curveParams(i: BaseInput & Partial<LaunchParams>): LaunchParams {
   return {
-    ...instantParams(i),
+    ...instantParams(stripUndefined(i)),
     mode: Mode.Curve,
   }
 }
@@ -85,7 +108,7 @@ export function queueParams(
   i: BaseInput & Partial<LaunchParams> & { windowDuration?: number; hardCap?: bigint; capBps?: number },
 ): LaunchParams {
   return {
-    ...instantParams(i),
+    ...instantParams(stripUndefined(i)),
     mode: Mode.Queue,
   }
 }
@@ -97,17 +120,32 @@ export function queueParams(
  * 开盘区间取自「该股票 / ETH 池子」的 tick；照搬 ETH 的区间会让开盘价差十倍上下，
  * 而且**链上不会 revert，只会静默错价**。用 `stockMagnitude()` 算（见 stock.ts），
  * 别自己填。
+ *
+ * `startTickMagnitude` 在这里就核一遍形状：必须是正整数、小于 887272，且是发行池
+ * （`poolFee`，默认 1% 档）tickSpacing 的整数倍 —— 不满足的值要么上链 revert，要么根本不是
+ * `stockMagnitude()` 算出来的。
  */
 export function stockQuotedParams(
-  i: BaseInput & Partial<LaunchParams> & { quote: Address; startTickMagnitude: number },
+  input: BaseInput & Partial<LaunchParams> & { quote: Address; startTickMagnitude: number },
 ): LaunchParams {
+  const i = stripUndefined(input)
   if (!i.quote || i.quote === ZERO) {
     throw new Error('stockQuotedParams needs a real quote asset — pass the stock token address')
   }
-  if (!i.startTickMagnitude) {
+  const mag = i.startTickMagnitude
+  if (!mag) {
     throw new Error(
       'stockQuotedParams needs startTickMagnitude computed for THIS quote asset — use stockMagnitude(). ' +
         'Copying the ETH value opens the pool at the wrong price and the chain will not stop you.',
+    )
+  }
+  const poolFee = i.poolFee ?? POOL_FEE
+  const spacing = tickSpacingOf(poolFee)
+  if (!Number.isInteger(mag) || mag <= 0 || mag >= MAX_TICK_MAGNITUDE || mag % spacing !== 0) {
+    throw new Error(
+      `startTickMagnitude must be a positive integer below ${MAX_TICK_MAGNITUDE} and a multiple of the ` +
+        `launch pool's tickSpacing ${spacing} (poolFee ${poolFee}), got ${String(mag)} — use stockMagnitude() ` +
+        `with the same poolFee.`,
     )
   }
   return {

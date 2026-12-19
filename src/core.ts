@@ -7,6 +7,7 @@
 import {
   keccak256,
   concatHex,
+  defineChain,
   encodeAbiParameters,
   getAddress,
   toHex,
@@ -21,6 +22,35 @@ import {
 export const CHAIN_ID = 4663
 export const DEFAULT_RPC = 'https://rpc.mainnet.chain.robinhood.com'
 
+/**
+ * Robinhood Chain 主网的 viem `Chain` 定义。建 client 时传 `chain: robinhoodChain`。
+ *
+ * **浏览器钱包 / JSON-RPC 账户必须有它**：client 上没有 `chain` 时，viem 的 `writeContract`
+ * 在发送前会直接抛 `ChainNotFoundError`。`launch()` 在 client 没设 chain 时会自己带上它；
+ * client 设了别的链则在任何 RPC 之前拒绝。
+ */
+export const robinhoodChain = defineChain({
+  id: CHAIN_ID,
+  name: 'Robinhood Chain',
+  nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+  rpcUrls: { default: { http: [DEFAULT_RPC] } },
+})
+
+/** 支持的 Uniswap V3 费率档（百万分之一）。 */
+export const FEE_TIERS = Object.freeze([100, 500, 3000, 10_000] as const)
+
+/** 费率档对应的 tickSpacing（与 Uniswap V3 工厂默认启用的四档一致）。未知费率档直接抛错。 */
+export function tickSpacingOf(fee: number): number {
+  if (fee === 100) return 1
+  if (fee === 500) return 10
+  if (fee === 3000) return 60
+  if (fee === 10_000) return 200
+  throw new Error(`unknown fee tier ${fee} — supported: ${FEE_TIERS.join(', ')}`)
+}
+
+/** Uniswap V3 的 `TickMath.MAX_TICK`（887272）；`startTickMagnitude` 必须严格小于它。 */
+export const MAX_TICK_MAGNITUDE = 887_272
+
 /** v2 Portal 代理 —— 地址永不变，实现可升级。 */
 export const PORTAL: Address = '0x7a4EB7F99833178c6463184bd0D8d17b6FC2d59c'
 /** version 1 的代币实现（所有 EIP-1167 克隆都指向它）。 */
@@ -29,6 +59,15 @@ export const WETH: Address = '0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73'
 
 /** 发行池的费率档。全站的币都开在 1% 档，和 v1 一致。 */
 export const POOL_FEE = 10_000
+
+/**
+ * 是不是 32 字节的十六进制串（`0x` + 64 位 hex）—— `bytes32` 盐的唯一合法形态。
+ * 空串、短了 / 长了的、非 hex 的一律 false。
+ */
+export function isBytes32Hex(value: unknown): value is Hash {
+  return typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value)
+}
+
 /** ETH 计价发行的起始 tick 幅度。必须是 tickSpacing(200) 的整数倍。 */
 export const START_TICK_MAGNITUDE = 198_000
 

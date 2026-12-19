@@ -18,11 +18,11 @@ npm i @dontblink/sdk viem
 ```ts
 import { createPublicClient, createWalletClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { launch, instantParams, DEFAULT_RPC } from '@dontblink/sdk'
+import { launch, instantParams, robinhoodChain, DEFAULT_RPC } from '@dontblink/sdk'
 
 const account = privateKeyToAccount(process.env.PK as `0x${string}`)
-const publicClient = createPublicClient({ transport: http(DEFAULT_RPC) })
-const walletClient = createWalletClient({ account, transport: http(DEFAULT_RPC) })
+const publicClient = createPublicClient({ chain: robinhoodChain, transport: http(DEFAULT_RPC) })
+const walletClient = createWalletClient({ account, chain: robinhoodChain, transport: http(DEFAULT_RPC) })
 
 const { token, pool, vanity } = await launch({
   publicClient,
@@ -37,6 +37,14 @@ console.log(token) // 0x…dbdb
 That is the whole thing. Supply is fixed at 1B, all of it goes single-sided into a
 Uniswap V3 pool in the same transaction, and the LP position is minted straight into
 a lock contract that has no withdrawal path. You pay the launch fee and gas, nothing else.
+
+**Pass `chain: robinhoodChain` to both clients.** A browser wallet
+(`createWalletClient({ account, transport: custom(window.ethereum) })`, a JSON-RPC account)
+needs it: with no chain on the client, viem refuses to send at all (`ChainNotFoundError`).
+If you leave it out, `launch` passes `robinhoodChain` itself when it simulates and signs.
+If a client is configured with any *other* chain, `launch` throws before its first RPC call:
+a local key signs for `client.chain.id`, so a client set to chain 1 but pointed at a
+Robinhood Chain RPC would otherwise sign a transaction for chain 1.
 
 ---
 
@@ -59,7 +67,8 @@ produces a token that behaves differently than you meant.
 
 The builder decides the mode. Any other field can be overridden, but a `mode` in the
 input is ignored — spreading `instantParams(...)` into `curveParams` still gives you a
-curve launch.
+curve launch. A field set to `undefined` counts as not set: `{ bio: undefined, referrer: undefined }`
+gives the same params as `{}`, not an `undefined` referrer.
 
 ---
 
@@ -74,7 +83,7 @@ import { launch, stockQuotedParams, stockMagnitude } from '@dontblink/sdk'
 const NVDA = '0xd0601CE157Db5bdC3162BbaC2a2C8aF5320D9EEC'
 const { magnitude, info } = await stockMagnitude(publicClient, NVDA)
 
-console.log(`pricing off a pool with ${Number(info.wethDepth) / 1e18} WETH in it`)
+console.log(`pricing off the ${info.fee / 1e4}% pool: ${Number(info.activeWethDepth) / 1e18} WETH of depth at its current price`)
 
 await launch({
   publicClient, walletClient,
@@ -85,34 +94,52 @@ await launch({
 **Do not reuse the ETH magnitude for a stock-quoted launch.** The pool opens roughly
 ten times away from where you meant, the chain accepts it without reverting, and you
 find out from the chart. `stockMagnitude` reads the live tick of the stock's ETH pool
-and refuses outright if that pool is thinner than 1 WETH — a pool that shallow can be
-shoved by anyone willing to spend pocket change, and your opening price goes with it.
+and refuses outright if that pool is thinner than 1 WETH at its current price — a pool
+that shallow can be shoved by anyone willing to spend pocket change, and your opening
+price goes with it. `stockQuotedParams` rejects a `startTickMagnitude` that is not a
+positive multiple of the launch pool's tick spacing below 887272.
 
-WETH in the pool is not enough on its own. `stockMagnitude` also refuses:
+Depth means **WETH at the current price**, not WETH in the pool. For each fee tier the
+SDK computes the pool's active virtual WETH reserve from `pool.liquidity()` and
+`slot0().sqrtPriceX96` — `L / √P` when WETH is token0, `L · √P` when it is token1
+(exported as `activeWethDepth`) — and prices off the pool where that is largest. WETH
+parked in a range far from the price counts for nothing: a pool holding 100 WETH out of
+range plus `liquidity = 1` in range is refused, and cannot win the pool selection over
+the real one either. `stockMagnitude` refuses:
 
-- a pool with no **active liquidity** at its current price (`pool.liquidity()` is zero) —
-  WETH parked in a range far from the price passes a balance check but does nothing to
-  stop the price being pushed;
+- a pool with less than **1 WETH of active depth** at its current price, less than 1 WETH
+  in its balance, or `pool.liquidity()` below `minActiveLiquidity`;
 - a spot tick more than **200 ticks (~2%)** away from the pool's own **5-minute TWAP**
   (`pool.observe`) — a price someone just pushed doesn't match the last five minutes;
-- a pool whose oracle history is too short to cover that window. It throws rather than
-  trusting a price it cannot check; wait for history, grow it with
-  `pool.increaseObservationCardinalityNext(n)`, or use a shorter window.
+- a pool whose oracle history is too short to cover that window (`observe` reverts with
+  `OLD`). It throws rather than trusting a price it cannot check; wait for history, grow
+  it with `pool.increaseObservationCardinalityNext(n)`, or use a shorter window.
 
+If `observe` fails because of the RPC instead — HTTP 429 or 502, a timeout, a dropped
+connection — that is reported as an RPC error with the original error as `cause`. It
+says nothing about the pool's history, so retry; don't shorten the window.
+
+Both `readQuote` and `stockMagnitude` refuse a client whose `chain` is set to anything
+other than Robinhood Chain, or whose RPC reports another chain id, before reading a pool.
 All reads are pinned to one block, and the thresholds are adjustable:
 
 ```ts
 const { magnitude, info } = await stockMagnitude(publicClient, NVDA, {
-  twapSeconds: 300,        // TWAP window; 0 turns the TWAP check off (not recommended)
-  maxTickDeviation: 200,   // max |spot − TWAP|, in ticks
-  minActiveLiquidity: 1n,  // minimum in-range liquidity
+  twapSeconds: 300,              // TWAP window; 0 turns the TWAP check off (not recommended)
+  maxTickDeviation: 200,         // max |spot − TWAP|, in ticks
+  minActiveWeth: 10n ** 18n,     // min active WETH depth (and WETH balance) of the pool, in wei
+  minActiveLiquidity: 1n,        // min pool.liquidity()
+  tiers: [500, 3000, 10_000],    // fee tiers to look in; any of 100 | 500 | 3000 | 10000
 })
-console.log(info.spotTick, info.twapTick, info.activeLiquidity, info.blockNumber)
+console.log(info.pool, info.fee, info.activeWethDepth, info.spotTick, info.twapTick, info.blockNumber)
 ```
 
 The opening price is still computed from the spot tick — the same number the website
 computes — and the TWAP only vetoes it. These checks stop a quick push of the price; they
 do not stop someone willing to hold it off-market for the whole window against arbitrage.
+Active depth is depth *near* the current price: a narrow position with a large `L` raises
+it cheaply. The TWAP and the WETH-balance floor still apply to such a pool; to price off a
+pool you trust and nothing else, pass only its tier in `tiers`.
 
 There is no published Chainlink feed for these assets on this chain (checked
 2026-08-19), so the pool *is* the price. That is also why only a few stocks are
@@ -163,9 +190,10 @@ you have already paid. Skip it with `options: { verify: false }` if you are batc
 have already verified once.
 
 Independently of that option, `launch` checks before it signs that both clients are on
-Robinhood Chain (4663), that `params.version` is 1, and that the simulated launch returns
-the derived token address. After broadcasting it throws if the transaction was mined but
-reverted, instead of returning a token that does not exist.
+Robinhood Chain (4663) — the `chain` they were created with, if any, and the chain id their
+RPC reports — that `params.version` is 1, that a salt you pass is 32 bytes of hex, and that
+the simulated launch returns the derived token address. After broadcasting it throws if
+the transaction was mined but reverted, instead of returning a token that does not exist.
 
 ---
 
@@ -179,6 +207,9 @@ reverted, instead of returning a token that does not exist.
 | Token implementation (v1) | `0xbdB3695972c977488F3B45607FF35432B5497702` |
 | LP lock | `0x137f67344563cC98b0E2A5Ee644849bc846E070D` |
 | WETH | `0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73` |
+
+**Chain.** `robinhoodChain` is the viem `Chain` for Robinhood Chain mainnet (id 4663,
+ETH, `DEFAULT_RPC`). Pass it as `chain` when you create your clients.
 
 **`launch()` returns**
 
