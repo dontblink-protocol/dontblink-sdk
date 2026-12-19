@@ -260,10 +260,10 @@ test('launch: 替换校验 —— cancelled / replaced 改目标或 calldata / v
     })
   }
 
-  // 替换交易省略了 input/value 但无冲突字段时，兜底查 PORTAL.launches(token)
+  // 替换交易省略了 input/value 但无冲突字段且带 blockNumber 时，兜底查 PORTAL.launches(token)
   const fallbackOk = launchClients({
     onWait: ({ onReplaced }) => {
-      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 100n }
       onReplaced({ reason: 'repriced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
       return receipt
     },
@@ -274,7 +274,7 @@ test('launch: 替换校验 —— cancelled / replaced 改目标或 calldata / v
   const fallbackMissing = launchClients({
     launchesRecord: [ZERO, ZERO, ZERO, 0n, 0n, 0, 0, 0, 0n, 0, false],
     onWait: ({ onReplaced }) => {
-      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 100n }
       onReplaced({ reason: 'replaced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
       return receipt
     },
@@ -489,6 +489,129 @@ test('launch R4 ④：async onProgress 抛错（rejected Promise）不触发 unh
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
+})
+
+test('launch R5 ①：补查 getTransaction 返回错 hash C 或缺 hash → 立即抛 LaunchError 拒绝采用（不退回 launches）', async () => {
+  const hashB = `0x${'bb'.repeat(32)}`
+  const hashC = `0x${'cc'.repeat(32)}`
+  const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+
+  // 替换路径：getTransaction 返回错 hash C 或缺 hash，即使其余字段全对也必须立即拒绝
+  for (const [label, badHash] of [
+    ['返回错 hash C', hashC],
+    ['缺少 hash', undefined],
+  ]) {
+    const c = launchClients({
+      getTransaction: async () => ({ hash: badHash, to: PORTAL, from: CREATOR, input: expectedInput, value: FEE }),
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: hashB, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 321n }
+        onReplaced({ reason: 'repriced', transaction: { hash: hashB, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+        return receipt
+      },
+    })
+    await assert.rejects(
+      run(c),
+      (e) => {
+        assert.ok(e instanceof LaunchError, label)
+        assert.match(e.message, /mismatched transaction hash/, label)
+        assert.equal(e.txHash, TX, label)
+        assert.equal(e.replacementHash, hashB, label)
+        assert.equal(e.receiptHash, hashB, label)
+        assert.equal(e.salt, SALT, label)
+        assert.equal(e.predictedToken, PREDICTED, label)
+        assert.equal(e.phase, 'confirm', label)
+        return true
+      },
+      label,
+    )
+    assert.ok(!c.calls.includes('read:launches'), `${label} 不得退回 launches`)
+  }
+
+  // 非替换路径：receipt.from 缺失、补查 getTransaction 返回错 hash C → 拒绝
+  const cNonReplaced = launchClients({
+    receiptOverride: { from: undefined },
+    getTransaction: async () => ({ hash: hashC, to: PORTAL, from: CREATOR }),
+  })
+  await assert.rejects(run(cNonReplaced), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /mismatched transaction hash/)
+    assert.equal(e.txHash, TX)
+    assert.equal(e.receiptHash, TX)
+    return true
+  })
+})
+
+test('launch R5 ②：PORTAL.launches(token) 兜底严禁缺 receipt.blockNumber 时回退 latest', async () => {
+  const hashB = `0x${'bb'.repeat(32)}`
+  for (const missingBlock of [undefined, null]) {
+    const c = launchClients({
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: hashB, status: 'success', to: PORTAL, from: CREATOR, blockNumber: missingBlock }
+        onReplaced({ reason: 'repriced', transaction: { hash: hashB, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+        return receipt
+      },
+    })
+    await assert.rejects(run(c), (e) => {
+      assert.ok(e instanceof LaunchError)
+      assert.match(e.message, /receipt\.blockNumber/)
+      assert.match(e.message, /latest/)
+      assert.equal(e.txHash, TX)
+      assert.equal(e.replacementHash, hashB)
+      assert.equal(e.receiptHash, hashB)
+      assert.equal(e.salt, SALT)
+      assert.equal(e.predictedToken, PREDICTED)
+      assert.equal(e.phase, 'confirm')
+      return true
+    })
+    assert.ok(!c.calls.includes('read:launches'), '缺 blockNumber 时不得以 latest 调 launches')
+  }
+})
+
+test('launch R5 ③：先核替代号 B 与回执号 C 一致再判 status；冲突与回滚均完整保留原号、替代号与回执号', async () => {
+  const hashB = `0x${'bb'.repeat(32)}`
+  const hashC = `0x${'cc'.repeat(32)}`
+
+  // 1) onReplaced 报 B、回执号为 C 且 status 为 reverted → 优先报 replacement hash mismatch，完整保留 A/B/C
+  const conflictReverted = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: hashC, status: 'reverted', to: PORTAL, from: CREATOR, blockNumber: 555n }
+      onReplaced({ reason: 'repriced', transaction: { hash: hashB, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  await assert.rejects(run(conflictReverted), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /replacement hash mismatch/)
+    assert.ok(e.message.includes(TX) && e.message.includes(hashB) && e.message.includes(hashC))
+    assert.equal(e.txHash, TX)
+    assert.equal(e.replacementHash, hashB)
+    assert.equal(e.receiptHash, hashC)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    assert.equal(e.phase, 'confirm')
+    return true
+  })
+
+  // 2) onReplaced 报 B、回执号同为 B 但 status 为 reverted → 报 reverted，同时保留原号 A、替代号 B 与回执号 B
+  const replacedReverted = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: hashB, status: 'reverted', to: PORTAL, from: CREATOR, blockNumber: 556n }
+      onReplaced({ reason: 'repriced', transaction: { hash: hashB, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  await assert.rejects(run(replacedReverted), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /reverted/)
+    assert.ok(e.message.includes(TX) && e.message.includes(hashB))
+    assert.equal(e.txHash, TX)
+    assert.equal(e.replacementHash, hashB)
+    assert.equal(e.receiptHash, hashB)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    assert.equal(e.phase, 'confirm')
+    return true
+  })
 })
 
 test('launch: 广播后 onProgress 抛错不中断等回执；waitForTransactionReceipt 失败抛 LaunchError 保留 txHash/salt', async () => {

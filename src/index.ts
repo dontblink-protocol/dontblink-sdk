@@ -59,8 +59,10 @@ export type LaunchErrorPhase = 'confirm'
 export class LaunchError extends Error {
   /** 最初签名并广播的交易哈希。 */
   readonly txHash: Hash
-  /** 交易被加速 / 取消 / 替换时，实际落块的替换交易哈希。 */
+  /** 交易被加速 / 取消 / 替换时，替换交易的哈希。 */
   readonly replacementHash?: Hash
+  /** 实际返回回执的交易哈希（若已拿到回执）。 */
+  readonly receiptHash?: Hash
   /** 本次发行使用的盐。 */
   readonly salt: Hash
   /** 推导并经模拟核对的代币地址。 */
@@ -73,6 +75,7 @@ export class LaunchError extends Error {
     info: {
       txHash: Hash
       replacementHash?: Hash
+      receiptHash?: Hash
       salt: Hash
       predictedToken: Address
       phase: LaunchErrorPhase
@@ -83,6 +86,7 @@ export class LaunchError extends Error {
     this.name = 'LaunchError'
     this.txHash = info.txHash
     if (info.replacementHash !== undefined) this.replacementHash = info.replacementHash
+    if (info.receiptHash !== undefined) this.receiptHash = info.receiptHash
     this.salt = info.salt
     this.predictedToken = info.predictedToken
     this.phase = info.phase
@@ -308,40 +312,59 @@ export async function launch(args: {
   const finalTxHash = receipt.transactionHash
   const reportedReplacementHash = replaced?.transaction?.hash
   const isDifferentHash = finalTxHash.toLowerCase() !== txHash.toLowerCase()
-  const replacementHash = isDifferentHash ? finalTxHash : undefined
+  const effectiveReplacementHash =
+    reportedReplacementHash ?? (isDifferentHash ? finalTxHash : undefined)
 
-  // 1. 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。
-  if (receipt.status !== 'success') {
-    const txNote = replacementHash
-      ? `launch transaction ${txHash} (replaced by ${replacementHash})`
-      : `launch transaction ${txHash}`
-    throw new LaunchError(
-      `${txNote} was mined but reverted (status: ${receipt.status}, salt: ${salt}) — no token was launched. ` +
-        `A reverted transaction transfers no ETH; only the gas was spent.`,
-      { txHash, replacementHash, salt, predictedToken: expectedToken, phase: 'confirm' },
-    )
-  }
-
-  // 2. 钱包取消交易（如 0 ETH 自转成功）—— 绝不能把预先模拟的地址当成发币成功返回。
-  if (replaced?.reason === 'cancelled') {
-    const cancelHash = reportedReplacementHash ?? finalTxHash
-    const conflictNote =
-      reportedReplacementHash && finalTxHash.toLowerCase() !== reportedReplacementHash.toLowerCase()
-        ? ` (receipt hash ${finalTxHash})`
-        : ''
-    throw new LaunchError(
-      `launch transaction ${txHash} was cancelled by replacement transaction ${cancelHash}${conflictNote} (salt: ${salt}) — ` +
-        `no token was launched.`,
-      { txHash, replacementHash: cancelHash, salt, predictedToken: expectedToken, phase: 'confirm' },
-    )
-  }
-
-  // 3. onReplaced 报告的替换交易号（B）与回执交易号（C）必须一致。
+  // 1. 先核对 onReplaced 报告的替换交易号（B）与回执交易号（C）是否一致 —— 无论回执成功还是回滚，
+  //    一旦对不上就不能拿另一笔交易的回执当成本次结果，且同时保留原号、替代号与回执号。
   if (reportedReplacementHash && finalTxHash.toLowerCase() !== reportedReplacementHash.toLowerCase()) {
     throw new LaunchError(
       `launch transaction ${txHash} replacement hash mismatch: onReplaced reported ${reportedReplacementHash}, ` +
-        `but receipt returned ${finalTxHash} (salt: ${salt}) — refusing to report success.`,
-      { txHash, replacementHash: reportedReplacementHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+        `but receipt returned ${finalTxHash} (status: ${receipt.status}, salt: ${salt}) — refusing to report success.`,
+      {
+        txHash,
+        replacementHash: reportedReplacementHash,
+        receiptHash: finalTxHash,
+        salt,
+        predictedToken: expectedToken,
+        phase: 'confirm',
+      },
+    )
+  }
+
+  // 2. 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。
+  if (receipt.status !== 'success') {
+    const txNote = effectiveReplacementHash
+      ? `launch transaction ${txHash} (replaced by ${effectiveReplacementHash}, receipt ${finalTxHash})`
+      : `launch transaction ${txHash} (receipt ${finalTxHash})`
+    throw new LaunchError(
+      `${txNote} was mined but reverted (status: ${receipt.status}, salt: ${salt}) — no token was launched. ` +
+        `A reverted transaction transfers no ETH; only the gas was spent.`,
+      {
+        txHash,
+        replacementHash: effectiveReplacementHash,
+        receiptHash: finalTxHash,
+        salt,
+        predictedToken: expectedToken,
+        phase: 'confirm',
+      },
+    )
+  }
+
+  // 3. 钱包取消交易（如 0 ETH 自转成功）—— 绝不能把预先模拟的地址当成发币成功返回。
+  if (replaced?.reason === 'cancelled') {
+    const cancelHash = reportedReplacementHash ?? finalTxHash
+    throw new LaunchError(
+      `launch transaction ${txHash} was cancelled by replacement transaction ${cancelHash} (receipt ${finalTxHash}, salt: ${salt}) — ` +
+        `no token was launched.`,
+      {
+        txHash,
+        replacementHash: cancelHash,
+        receiptHash: finalTxHash,
+        salt,
+        predictedToken: expectedToken,
+        phase: 'confirm',
+      },
     )
   }
 
@@ -358,12 +381,33 @@ export async function launch(args: {
       fetchedTx = null
       return null
     }
+    let tx: Awaited<ReturnType<PublicClient['getTransaction']>> | null | undefined
     try {
-      const tx = await publicClient.getTransaction({ hash: finalTxHash })
-      fetchedTx = tx ? { to: tx.to, from: tx.from, input: tx.input, value: tx.value } : null
+      tx = await publicClient.getTransaction({ hash: finalTxHash })
     } catch {
       fetchedTx = null
+      return null
     }
+    if (!tx) {
+      fetchedTx = null
+      return null
+    }
+    if (typeof tx.hash !== 'string' || tx.hash.toLowerCase() !== finalTxHash.toLowerCase()) {
+      const replacementNote = effectiveReplacementHash ? `, replacement ${effectiveReplacementHash}` : ''
+      throw new LaunchError(
+        `getTransaction(${finalTxHash}) returned mismatched transaction hash ${String(tx.hash ?? 'missing')} ` +
+          `for launch transaction ${txHash}${replacementNote} (receipt ${finalTxHash}, salt: ${salt}) — refusing to trust node response.`,
+        {
+          txHash,
+          replacementHash: effectiveReplacementHash,
+          receiptHash: finalTxHash,
+          salt,
+          predictedToken: expectedToken,
+          phase: 'confirm',
+        },
+      )
+    }
+    fetchedTx = { to: tx.to, from: tx.from, input: tx.input, value: tx.value }
     return fetchedTx
   }
 
@@ -413,13 +457,28 @@ export async function launch(args: {
       checkValue(resolvedValue)
 
     if (!isSameLaunch && !hasExplicitConflict && receiptToMatches && hasVerifiedFrom) {
+      // 严禁在缺少 receipt.blockNumber 时回退 latest 状态当作本次回执的成交证明。
+      if (receipt.blockNumber == null) {
+        throw new LaunchError(
+          `launch transaction ${txHash} replacement ${finalTxHash} is missing tx input/value and receipt.blockNumber ` +
+            `(receipt ${finalTxHash}, salt: ${salt}) — refusing to verify against "latest" chain state; check the transaction on-chain.`,
+          {
+            txHash,
+            replacementHash: effectiveReplacementHash ?? finalTxHash,
+            receiptHash: finalTxHash,
+            salt,
+            predictedToken: expectedToken,
+            phase: 'confirm',
+          },
+        )
+      }
       try {
         const launchRecord = (await publicClient.readContract({
           address: PORTAL,
           abi: portalAbi,
           functionName: 'launches',
           args: [expectedToken],
-          ...(receipt.blockNumber !== undefined ? { blockNumber: receipt.blockNumber } : {}),
+          blockNumber: receipt.blockNumber,
         })) as readonly [Address, Address, Address, bigint, bigint, number, number, number, bigint, number, boolean]
         const [
           launchCreator,
@@ -457,7 +516,14 @@ export async function launch(args: {
       throw new LaunchError(
         `launch transaction ${txHash} was ${replaced.reason} by a different transaction ${finalTxHash} ` +
           `(not verified as this Portal.launch call, salt: ${salt}) — no token was launched by this request.`,
-        { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+        {
+          txHash,
+          replacementHash: effectiveReplacementHash ?? finalTxHash,
+          receiptHash: finalTxHash,
+          salt,
+          predictedToken: expectedToken,
+          phase: 'confirm',
+        },
       )
     }
   } else {
@@ -466,7 +532,14 @@ export async function launch(args: {
       throw new LaunchError(
         `receipt hash ${finalTxHash} does not match broadcast launch transaction ${txHash} (salt: ${salt}) ` +
           `without a verified replacement — refusing to report success.`,
-        { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+        {
+          txHash,
+          replacementHash: finalTxHash,
+          receiptHash: finalTxHash,
+          salt,
+          predictedToken: expectedToken,
+          phase: 'confirm',
+        },
       )
     }
     let verifiedFrom: Address | null | undefined = receipt.from
@@ -480,7 +553,7 @@ export async function launch(args: {
         `launch transaction ${txHash} receipt target/sender mismatch or unverifiable ` +
           `(expected to=${expectedPortal}, from=${creator}; got to=${receipt.to ?? 'null'}, ` +
           `from=${verifiedFrom ?? 'missing'}, salt: ${salt}) — refusing to report success.`,
-        { txHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+        { txHash, receiptHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
       )
     }
   }
