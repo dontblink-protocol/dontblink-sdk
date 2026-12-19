@@ -13,6 +13,7 @@ import {
   toHex,
   parseAbi,
   type Address,
+  type Chain,
   type Hash,
   type Hex,
   type PublicClient,
@@ -29,7 +30,7 @@ export const DEFAULT_RPC = 'https://rpc.mainnet.chain.robinhood.com'
  * 在发送前会直接抛 `ChainNotFoundError`。`launch()` 在 client 没设 chain 时会自己带上它；
  * client 设了别的链则在任何 RPC 之前拒绝。
  */
-export const robinhoodChain = defineChain({
+export const robinhoodChain: Chain = defineChain({
   id: CHAIN_ID,
   name: 'Robinhood Chain',
   nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },

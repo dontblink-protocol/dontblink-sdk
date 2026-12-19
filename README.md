@@ -113,7 +113,8 @@ the real one either. `stockMagnitude` refuses:
   (`pool.observe`) — a price someone just pushed doesn't match the last five minutes;
 - a pool whose oracle history is too short to cover that window (`observe` reverts with
   `OLD`). It throws rather than trusting a price it cannot check; wait for history, grow
-  it with `pool.increaseObservationCardinalityNext(n)`, or use a shorter window.
+  it with `pool.increaseObservationCardinalityNext(n)`, or use a shorter window. Other
+  contract reverts from `observe` also reject the quote without suggesting a shorter window.
 
 If `observe` fails because of the RPC instead — HTTP 429 or 502, a timeout, a dropped
 connection — that is reported as an RPC error with the original error as `cause`. It
@@ -192,8 +193,14 @@ have already verified once.
 Independently of that option, `launch` checks before it signs that both clients are on
 Robinhood Chain (4663) — the `chain` they were created with, if any, and the chain id their
 RPC reports — that `params.version` is 1, that a salt you pass is 32 bytes of hex, and that
-the simulated launch returns the derived token address. After broadcasting it throws if
-the transaction was mined but reverted, instead of returning a token that does not exist.
+the simulated launch returns the derived token address. After broadcasting, it isolates
+`onProgress` errors so receipt confirmation is never skipped, verifies the mined receipt
+succeeded against `PORTAL` from your account, and handles same-nonce replacements: a speed-up
+(`repriced`) of the same launch returns the final mined `receipt.transactionHash`, while a
+cancellation (`cancelled`), replacement with a different transaction (`replaced`), on-chain
+revert, or receipt wait failure throws a `LaunchError` carrying `txHash`, optional
+`replacementHash`, `salt`, `predictedToken`, and `phase: 'confirm'` so you can inspect the
+broadcast transaction before retrying.
 
 ---
 

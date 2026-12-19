@@ -204,9 +204,18 @@ function nodeText(e: ErrorLink): string {
   return parts.filter((p): p is string => typeof p === 'string').join(' | ')
 }
 
+/** JSON-RPC 节点常用来承载合法 execution revert 错误体的 HTTP 状态码（viem 2.57+ 会在 RpcRequestError 上保留 .status）。 */
+const JSON_RPC_REVERT_HTTP_STATUSES = new Set([200, 400, 500])
+
 function isTransportLink(e: ErrorLink): boolean {
   if (typeof e.name === 'string' && TRANSPORT_ERROR_NAMES.has(e.name)) return true
-  if (typeof e.status === 'number') return true // HTTP 状态码只会出现在传输层错误上
+  if (typeof e.status === 'number') {
+    // 非 RpcRequestError（如 HttpRequestError）、纯传输状态码（408/429/502/503/504 等），
+    // 或自身不含正面 revert 证据的 RpcRequestError（如 HTTP 500 + -32603），一律按传输/节点错误判定。
+    if (e.name !== 'RpcRequestError' || !JSON_RPC_REVERT_HTTP_STATUSES.has(e.status) || !isRevertLink(e)) {
+      return true
+    }
+  }
   if (typeof e.code === 'string' && NETWORK_CODE.test(e.code)) return true
   if (TRANSPORT_ERROR_CODES.has(e.code)) return true
   return TRANSPORT_TEXT.test(nodeText(e))
@@ -259,6 +268,13 @@ function revertReason(error: unknown): string | undefined {
     if (e.name === 'ContractFunctionRevertedError' && typeof e.reason === 'string' && e.reason) return e.reason
   }
   return undefined
+}
+
+/** 该 revert 是否明确属于 Uniswap V3 `Oracle.observe` 观测历史覆盖不足（`OLD`）。 */
+function isOldObservationRevert(error: unknown): boolean {
+  const reason = revertReason(error)
+  if (reason !== undefined) return OLD_REASON.test(reason)
+  return errorChain(error).some((e) => OLD_REASON.test(nodeText(e)))
 }
 
 /** 与 Uniswap V3 `OracleLibrary.consult` 相同：两次累计值之差除以秒数，向负无穷取整。 */
@@ -449,11 +465,19 @@ export async function readQuote(client: PublicClient, quote: Address, opts: Quot
     } catch (error) {
       if (isContractRevert(error)) {
         const reason = revertReason(error)
+        if (isOldObservationRevert(error)) {
+          throw new Error(
+            `quote pool ${best.pool} cannot report a ${twapSeconds}s TWAP (observation cardinality ${best.observationCardinality}) — ` +
+              `observe() reverted${reason ? ` with "${reason}"` : ' with "OLD"'}: its oracle history does not cover the window, so the ` +
+              `spot price cannot be checked. Refusing rather than trusting an unverifiable price. Retry once the pool has ` +
+              `enough history, grow it with pool.increaseObservationCardinalityNext(n), or pass a shorter twapSeconds.`,
+            { cause: error },
+          )
+        }
         throw new Error(
           `quote pool ${best.pool} cannot report a ${twapSeconds}s TWAP (observation cardinality ${best.observationCardinality}) — ` +
-            `observe() reverted${reason ? ` with "${reason}"` : ''}: its oracle history does not cover the window, so the ` +
-            `spot price cannot be checked. Refusing rather than trusting an unverifiable price. Retry once the pool has ` +
-            `enough history, grow it with pool.increaseObservationCardinalityNext(n), or pass a shorter twapSeconds.`,
+            `observe() reverted${reason ? ` with "${reason}"` : ' without a reason'}, so the spot price cannot be checked. ` +
+            `Refusing rather than trusting an unverifiable price; check the pool contract or RPC state before retrying.`,
           { cause: error },
         )
       }

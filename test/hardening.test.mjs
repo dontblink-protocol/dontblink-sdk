@@ -7,8 +7,10 @@ import assert from 'node:assert/strict'
 import {
   ContractFunctionRevertedError,
   HttpRequestError,
+  RpcRequestError,
   TimeoutError,
   encodeErrorResult,
+  encodeFunctionData,
   getAddress,
   parseAbi,
 } from 'viem'
@@ -20,9 +22,11 @@ const {
   DEFAULT_MAX_TICK_DEVIATION,
   DEFAULT_RPC,
   DEFAULT_TWAP_SECONDS,
+  LaunchError,
   MIN_ACTIVE_LIQUIDITY,
   MIN_QUOTE_POOL_WETH,
   Mode,
+  PORTAL,
   START_TICK_MAGNITUDE,
   V3_FACTORY,
   WETH,
@@ -33,6 +37,7 @@ const {
   instantParams,
   isContractRevert,
   launch,
+  portalAbi,
   predictToken,
   queueParams,
   robinhoodChain,
@@ -59,6 +64,9 @@ function launchClients({
   simulatedToken = predicted,
   publicChain,
   walletChain,
+  receiptOverride,
+  onWait,
+  launchesRecord,
 } = {}) {
   const calls = []
   const publicClient = {
@@ -68,6 +76,10 @@ function launchClients({
       calls.push(`read:${req.functionName}`)
       if (req.functionName === 'predictToken') return predicted
       if (req.functionName === 'fees') return [fee, 100, 2000, 0]
+      if (req.functionName === 'launches') {
+        if (launchesRecord) return launchesRecord
+        return [CREATOR, ZERO, LAUNCH_POOL, 1n, 0n, 10000, 1, 0, 0n, 0, true]
+      }
       throw new Error(`unexpected read ${req.functionName}`)
     },
     async simulateContract(req) {
@@ -75,9 +87,10 @@ function launchClients({
       publicClient.simulated = req
       return { request: { ...req }, result: [simulatedToken, LAUNCH_POOL] }
     },
-    async waitForTransactionReceipt({ hash }) {
+    async waitForTransactionReceipt(args) {
       calls.push('waitForReceipt')
-      return { transactionHash: hash, status }
+      if (onWait) return await onWait(args)
+      return { transactionHash: args.hash, status, to: PORTAL, from: CREATOR, ...receiptOverride }
     },
   }
   const walletClient = {
@@ -137,10 +150,160 @@ test('launch: client.chain 配成别的链 —— 在任何 RPC（含 getChainId
   }
 })
 
-test('launch: 回执 status 不是 success 必须抛错，不能把 revert 当成功返回', async () => {
+test('launch: 回执 status 不是 success 必须抛 LaunchError，带上 txHash / salt / predictedToken', async () => {
   const c = launchClients({ status: 'reverted' })
-  await assert.rejects(run(c), (e) => /reverted/.test(e.message) && e.message.includes(TX))
+  await assert.rejects(run(c), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /reverted/)
+    assert.ok(e.message.includes(TX))
+    assert.ok(e.message.includes(SALT))
+    assert.equal(e.txHash, TX)
+    assert.equal(e.replacementHash, undefined)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    assert.equal(e.phase, 'confirm')
+    return true
+  })
   assert.ok(c.calls.includes('sign'))
+})
+
+test('launch: 回执基本一致性校验（to 非 PORTAL、to 为 null、from 非 creator、无 onReplaced 时哈希变化）一律拒绝', async () => {
+  const other = getAddress('0x9999999999999999999999999999999999999999')
+  const altTx = `0x${'cd'.repeat(32)}`
+  for (const [label, receiptOverride, pattern] of [
+    ['to 为其他合约', { to: other }, /target\/sender mismatch/],
+    ['to 为 null', { to: null }, /target\/sender mismatch/],
+    ['from 为他人', { from: other }, /target\/sender mismatch/],
+    ['无替换事件却返回不同哈希', { transactionHash: altTx }, /does not match broadcast/],
+  ]) {
+    const c = launchClients({ receiptOverride })
+    await assert.rejects(run(c), (e) => {
+      assert.ok(e instanceof LaunchError, label)
+      assert.match(e.message, pattern, label)
+      assert.equal(e.txHash, TX, label)
+      assert.equal(e.salt, SALT, label)
+      assert.equal(e.predictedToken, PREDICTED, label)
+      assert.equal(e.phase, 'confirm', label)
+      return true
+    })
+  }
+})
+
+test('launch: 替换校验 —— cancelled / replaced 改目标或 calldata / value 变更均拒绝；repriced 同一发币返回新哈希', async () => {
+  const newTx = `0x${'cd'.repeat(32)}`
+  const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+  const otherInput = encodeFunctionData({
+    abi: portalAbi,
+    functionName: 'launch',
+    args: [instantParams({ name: 'Other', symbol: 'OTH' }), SALT],
+  })
+
+  // repriced 且 calldata/to/from/value 全匹配 → 成功并返回新哈希
+  const ok = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+      onReplaced({
+        reason: 'repriced',
+        transaction: { hash: newTx, to: PORTAL, from: CREATOR, input: expectedInput, value: FEE },
+        transactionReceipt: receipt,
+      })
+      return receipt
+    },
+  })
+  const r = await run(ok)
+  assert.equal(r.txHash, newTx)
+  assert.equal(r.token, PREDICTED)
+
+  // cancelled → 拒绝
+  const cancelled = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: CREATOR, from: CREATOR }
+      onReplaced({
+        reason: 'cancelled',
+        transaction: { hash: newTx, to: CREATOR, from: CREATOR, input: '0x', value: 0n },
+        transactionReceipt: receipt,
+      })
+      return receipt
+    },
+  })
+  await assert.rejects(run(cancelled), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /cancelled/)
+    assert.equal(e.txHash, TX)
+    assert.equal(e.replacementHash, newTx)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    return true
+  })
+
+  // replaced 到同 PORTAL 但不同 calldata 或不同 value → 拒绝
+  for (const badTx of [
+    { hash: newTx, to: PORTAL, from: CREATOR, input: otherInput, value: FEE },
+    { hash: newTx, to: PORTAL, from: CREATOR, input: expectedInput, value: 0n },
+  ]) {
+    const c = launchClients({
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+        onReplaced({ reason: 'replaced', transaction: badTx, transactionReceipt: receipt })
+        return receipt
+      },
+    })
+    await assert.rejects(run(c), (e) => {
+      assert.ok(e instanceof LaunchError)
+      assert.match(e.message, /replaced by a different transaction/)
+      assert.equal(e.txHash, TX)
+      assert.equal(e.replacementHash, newTx)
+      return true
+    })
+  }
+
+  // 替换交易省略了 input/value 但无冲突字段时，兜底查 PORTAL.launches(token)
+  const fallbackOk = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+      onReplaced({ reason: 'repriced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  assert.equal((await run(fallbackOk)).txHash, newTx)
+  assert.ok(fallbackOk.calls.includes('read:launches'))
+
+  const fallbackMissing = launchClients({
+    launchesRecord: [ZERO, ZERO, ZERO, 0n, 0n, 0, 0, 0, 0n, 0, false],
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+      onReplaced({ reason: 'replaced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  await assert.rejects(run(fallbackMissing), (e) => e instanceof LaunchError && /different transaction/.test(e.message))
+})
+
+test('launch: 广播后 onProgress 抛错不中断等回执；waitForTransactionReceipt 失败抛 LaunchError 保留 txHash/salt', async () => {
+  const c1 = launchClients()
+  const r = await run(c1, {
+    options: {
+      onProgress(msg) {
+        if (msg === 'Waiting for confirmation') throw new Error('logger crashed')
+      },
+    },
+  })
+  assert.equal(r.txHash, TX)
+  assert.equal(r.token, PREDICTED)
+  assert.ok(c1.calls.includes('waitForReceipt'))
+
+  const netErr = new Error('timed out waiting for receipt')
+  const c2 = launchClients({ onWait: async () => { throw netErr } })
+  await assert.rejects(run(c2), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.equal(e.txHash, TX)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    assert.equal(e.phase, 'confirm')
+    assert.equal(e.cause, netErr)
+    assert.ok(e.message.includes(TX) && e.message.includes(SALT))
+    return true
+  })
 })
 
 test('launch: 发行费超过 maxLaunchFee —— 在模拟和签名之前拒绝', async () => {
@@ -569,6 +732,25 @@ test('observe 的 viem revert（带 OLD 数据）—— 按观测历史不够处
   })
 })
 
+test('observe 的非 OLD 合约 revert（无原因或其它原因）—— 仍拒绝报价，但不误导性建议缩短 twapSeconds', async () => {
+  const pausedData = encodeErrorResult({ abi: parseAbi(['error Error(string)']), errorName: 'Error', args: ['PAUSED'] })
+  const cases = [
+    new Error('execution reverted'),
+    new ContractFunctionRevertedError({ abi: [], data: pausedData, functionName: 'observe' }),
+  ]
+  for (const cause of cases) {
+    const { client } = quoteClient({ pools: { 10000: deepActive }, observeError: cause })
+    await assert.rejects(stockMagnitude(client, QUOTE), (e) => {
+      assert.match(e.message, /cannot report a 300s TWAP/)
+      assert.match(e.message, /observe\(\) reverted/)
+      assert.ok(NOT_TWAP_ADVICE(e), e.message)
+      assert.equal(isContractRevert(e.cause), true)
+      assert.equal(e.cause, cause)
+      return true
+    })
+  }
+})
+
 const NOT_TWAP_ADVICE = (e) => !/increaseObservationCardinalityNext|shorter twapSeconds|oracle history does not cover/.test(e.message)
 
 test('observe 因 RPC / 网络失败（429、502、超时、断连、限流）—— 按传输错误抛出，绝不建议缩短或关闭 TWAP（M-02）', async () => {
@@ -597,8 +779,24 @@ test('observe 因 RPC / 网络失败（429、502、超时、断连、限流）�
   }
 })
 
-test('isContractRevert：只认正面的 revert 证据；有任何传输层特征就不算', () => {
+test('isContractRevert：只认正面的 revert 证据；兼容 viem 2.57+ HTTP 500 JSON-RPC revert，其余传输特征一律不算', () => {
   const oldData = encodeErrorResult({ abi: parseAbi(['error Error(string)']), errorName: 'Error', args: ['OLD'] })
+  const rpcRevert500 = Object.assign(
+    new RpcRequestError({ body: {}, error: { code: 3, message: 'execution reverted: OLD', data: oldData }, url: 'https://rpc.example' }),
+    { status: 500 },
+  )
+  const rpcInternal500 = Object.assign(
+    new RpcRequestError({ body: {}, error: { code: -32603, message: 'Internal JSON-RPC error.' }, url: 'https://rpc.example' }),
+    { status: 500 },
+  )
+  const rpcRateLimit429 = Object.assign(
+    new RpcRequestError({ body: {}, error: { code: 3, message: 'execution reverted: OLD' }, url: 'https://rpc.example' }),
+    { status: 429 },
+  )
+  const rpcGateway502 = Object.assign(
+    new RpcRequestError({ body: {}, error: { code: 3, message: 'execution reverted: OLD' }, url: 'https://rpc.example' }),
+    { status: 502 },
+  )
   const reverts = [
     new Error('execution reverted: OLD'),
     new Error('execution reverted'),
@@ -607,10 +805,15 @@ test('isContractRevert：只认正面的 revert 证据；有任何传输层特�
     new ContractFunctionRevertedError({ abi: [], data: oldData, functionName: 'observe' }),
     new ContractFunctionRevertedError({ abi: [], functionName: 'observe', message: 'execution reverted: OLD' }),
     Object.assign(new Error('x'), { name: 'ExecutionRevertedError' }),
+    rpcRevert500,
   ]
   for (const e of reverts) assert.equal(isContractRevert(e), true, e.message ?? JSON.stringify(e))
   const notReverts = [
-    new HttpRequestError({ url: 'https://rpc.example', status: 429, details: 'execution reverted' }), // 状态码优先
+    new HttpRequestError({ url: 'https://rpc.example', status: 429, details: 'execution reverted' }), // HttpRequestError 优先
+    new HttpRequestError({ url: 'https://rpc.example', status: 500, details: 'execution reverted: OLD' }), // 纯 HTTP 500 非 JSON-RPC
+    rpcInternal500,
+    rpcRateLimit429,
+    rpcGateway502,
     new TimeoutError({ body: {}, url: 'https://rpc.example' }),
     new ContractFunctionRevertedError({ abi: [], functionName: 'observe', message: 'request timed out' }),
     new ContractFunctionRevertedError({ abi: [], functionName: 'observe', message: 'header not found' }),

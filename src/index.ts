@@ -7,7 +7,15 @@
 // 不用信任我们（LP 锁死在字节码里、账本无许可、攻击复盘公开）——
 // 替用户签名会突然多出一个「你得信我们不乱来」的环节。
 
-import { getAddress, type Address, type Hash, type PublicClient, type WalletClient } from 'viem'
+import {
+  encodeFunctionData,
+  getAddress,
+  type Address,
+  type Hash,
+  type Hex,
+  type PublicClient,
+  type WalletClient,
+} from 'viem'
 import {
   CHAIN_ID,
   PORTAL,
@@ -30,11 +38,53 @@ export type LaunchResult = {
   token: Address
   /** Uniswap V3 池子。内盘（Curve）模式毕业前是零地址。 */
   pool: Address
+  /** 最终上链成交的交易哈希（若钱包对同一发币交易做了加速，此处为加速后的新哈希）。 */
   txHash: Hash
   /** 用的盐 —— 存下来，出问题时能复现这次发行。 */
   salt: Hash
   /** 有没有拿到靓号后缀。挖不到会退回随机盐，这里就是 false。 */
   vanity: boolean
+}
+
+export type LaunchErrorPhase = 'confirm'
+
+/**
+ * 交易已广播，但在等待或校验回执阶段失败时抛出的结构化错误。
+ *
+ * 调用方可以直接从错误对象读取已广播的 `txHash`、替换成交的 `replacementHash`（如有）、
+ * `salt` 与 `predictedToken` 去核对链上状态，避免在超时、断连或替换后盲目重复提交。
+ */
+export class LaunchError extends Error {
+  /** 最初签名并广播的交易哈希。 */
+  readonly txHash: Hash
+  /** 交易被加速 / 取消 / 替换时，实际落块的替换交易哈希。 */
+  readonly replacementHash?: Hash
+  /** 本次发行使用的盐。 */
+  readonly salt: Hash
+  /** 推导并经模拟核对的代币地址。 */
+  readonly predictedToken: Address
+  /** 失败所处的阶段。 */
+  readonly phase: LaunchErrorPhase
+
+  constructor(
+    message: string,
+    info: {
+      txHash: Hash
+      replacementHash?: Hash
+      salt: Hash
+      predictedToken: Address
+      phase: LaunchErrorPhase
+      cause?: unknown
+    },
+  ) {
+    super(message, info.cause !== undefined ? { cause: info.cause } : undefined)
+    this.name = 'LaunchError'
+    this.txHash = info.txHash
+    if (info.replacementHash !== undefined) this.replacementHash = info.replacementHash
+    this.salt = info.salt
+    this.predictedToken = info.predictedToken
+    this.phase = info.phase
+  }
 }
 
 export type LaunchOptions = {
@@ -188,17 +238,149 @@ export async function launch(args: {
   }
 
   // 5) 签名 + 广播 —— 用**你的**钱包
+  const expectedToken = getAddress(token)
+  const expectedPool = getAddress(pool)
+  const expectedPortal = getAddress(PORTAL)
+  const expectedData: Hex = encodeFunctionData({
+    abi: portalAbi,
+    functionName: 'launch',
+    args: [params, salt],
+  })
+
   say('Signing')
   const txHash = await walletClient.writeContract({ ...request, account, chain })
-  say('Waiting for confirmation')
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash })
-  // 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。
-  if (receipt.status !== 'success') {
-    throw new Error(
-      `launch transaction ${txHash} was mined but reverted (status: ${receipt.status}) — no token was launched. ` +
-        `A reverted transaction transfers no ETH; only the gas was spent.`,
+
+  // 交易已广播：后续的日志回调必须隔离，绝不能因用户 onProgress 抛错跳过回执等待或丢掉 txHash。
+  const safeSay = (msg: string) => {
+    try {
+      say(msg)
+    } catch {
+      // ignore user progress callback errors after broadcast
+    }
+  }
+  safeSay('Waiting for confirmation')
+
+  type ReplacementEvent = {
+    reason: 'cancelled' | 'replaced' | 'repriced'
+    transaction?: {
+      hash?: Hash
+      to?: Address | null
+      from?: Address | null
+      input?: Hex
+      value?: bigint
+    }
+  }
+  let replaced: ReplacementEvent | undefined
+  let receipt: Awaited<ReturnType<PublicClient['waitForTransactionReceipt']>>
+  try {
+    receipt = await publicClient.waitForTransactionReceipt({
+      hash: txHash,
+      onReplaced: (info) => {
+        replaced = info as ReplacementEvent
+        if (info.reason === 'repriced' && info.transaction?.hash) {
+          safeSay(`Transaction repriced (${info.transaction.hash}) — waiting for confirmation`)
+        }
+      },
+    })
+  } catch (cause) {
+    const replacementHash =
+      replaced?.transaction?.hash && replaced.transaction.hash.toLowerCase() !== txHash.toLowerCase()
+        ? replaced.transaction.hash
+        : undefined
+    throw new LaunchError(
+      `launch transaction ${txHash} was broadcast (salt: ${salt}, predicted token: ${expectedToken}), ` +
+        `but waiting for its receipt failed: ${cause instanceof Error ? cause.message : String(cause)}. ` +
+        `Check this transaction on-chain before retrying to avoid submitting a duplicate launch.`,
+      { txHash, replacementHash, salt, predictedToken: expectedToken, phase: 'confirm', cause },
     )
   }
 
-  return { token: getAddress(token), pool: getAddress(pool), txHash, salt, vanity }
+  const finalTxHash = receipt.transactionHash
+  const isDifferentHash = finalTxHash.toLowerCase() !== txHash.toLowerCase()
+  const replacementHash = isDifferentHash ? finalTxHash : undefined
+
+  // 1. 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。
+  if (receipt.status !== 'success') {
+    const txNote = replacementHash
+      ? `launch transaction ${txHash} (replaced by ${replacementHash})`
+      : `launch transaction ${txHash}`
+    throw new LaunchError(
+      `${txNote} was mined but reverted (status: ${receipt.status}, salt: ${salt}) — no token was launched. ` +
+        `A reverted transaction transfers no ETH; only the gas was spent.`,
+      { txHash, replacementHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+    )
+  }
+
+  // 2. 钱包取消交易（如 0 ETH 自转成功）—— 绝不能把预先模拟的地址当成发币成功返回。
+  if (replaced?.reason === 'cancelled') {
+    throw new LaunchError(
+      `launch transaction ${txHash} was cancelled by replacement transaction ${finalTxHash} (salt: ${salt}) — ` +
+        `no token was launched.`,
+      { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+    )
+  }
+
+  const receiptToMatches = receipt.to != null && getAddress(receipt.to) === expectedPortal
+  const receiptFromMatches = receipt.from == null || getAddress(receipt.from) === creator
+
+  // 3. 若发生了同 nonce 替换（replaced / repriced），校验最终成交的确实是同一笔发币交易。
+  if (replaced) {
+    const rtx = replaced.transaction
+    const txToMatches = rtx?.to != null && getAddress(rtx.to) === expectedPortal
+    const txFromMatches = rtx?.from == null || getAddress(rtx.from) === creator
+    const txInputMatches = typeof rtx?.input === 'string' && rtx.input.toLowerCase() === expectedData.toLowerCase()
+    const txValueMatches = rtx?.value === value
+
+    let isSameLaunch =
+      receiptToMatches && receiptFromMatches && txToMatches && txFromMatches && txInputMatches && txValueMatches
+
+    const hasExplicitConflict =
+      !receiptToMatches ||
+      !receiptFromMatches ||
+      (rtx?.to !== undefined && !txToMatches) ||
+      (rtx?.from !== undefined && !txFromMatches) ||
+      (rtx?.input !== undefined && !txInputMatches) ||
+      (rtx?.value !== undefined && !txValueMatches)
+
+    if (!isSameLaunch && !hasExplicitConflict) {
+      try {
+        const launchRecord = (await publicClient.readContract({
+          address: PORTAL,
+          abi: portalAbi,
+          functionName: 'launches',
+          args: [expectedToken],
+        })) as readonly [Address, Address, Address, bigint, bigint, number, number, number, bigint, number, boolean]
+        const [launchCreator, , , , , , , , , , exists] = launchRecord
+        isSameLaunch = exists === true && getAddress(launchCreator) === creator
+      } catch {
+        isSameLaunch = false
+      }
+    }
+
+    if (!isSameLaunch) {
+      throw new LaunchError(
+        `launch transaction ${txHash} was ${replaced.reason} by a different transaction ${finalTxHash} ` +
+          `(not this Portal.launch call, salt: ${salt}) — no token was launched by this request.`,
+        { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+      )
+    }
+  } else {
+    // 4. 未触发替换事件时的基本一致性校验：哈希、目标合约与发送方必须一致。
+    if (isDifferentHash) {
+      throw new LaunchError(
+        `receipt hash ${finalTxHash} does not match broadcast launch transaction ${txHash} (salt: ${salt}) ` +
+          `without a verified replacement — refusing to report success.`,
+        { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+      )
+    }
+    if (!receiptToMatches || !receiptFromMatches) {
+      throw new LaunchError(
+        `launch transaction ${txHash} receipt target/sender mismatch (expected to=${expectedPortal}, from=${creator}; ` +
+          `got to=${receipt.to ?? 'null'}, from=${receipt.from ?? 'null'}, salt: ${salt}) — refusing to report success.`,
+        { txHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+      )
+    }
+  }
+
+  return { token: expectedToken, pool: expectedPool, txHash: finalTxHash, salt, vanity }
 }

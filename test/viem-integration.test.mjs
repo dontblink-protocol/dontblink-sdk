@@ -13,6 +13,7 @@ import {
   decodeFunctionData,
   defineChain,
   encodeErrorResult,
+  encodeFunctionData,
   encodeFunctionResult,
   getAddress,
   http,
@@ -22,6 +23,7 @@ import {
   recoverTransactionAddress,
   toFunctionSelector,
 } from 'viem'
+import { waitForTransactionReceipt as viemWaitForTransactionReceipt } from 'viem/actions'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import * as sdk from '../dist/index.js'
 
@@ -59,9 +61,10 @@ const BLOCK_JSON = {
  * 一条「Robinhood Chain」：EIP-1193 provider，按 Portal 的 ABI 回答 eth_call，记下每一个请求。
  * eth_fillTransaction 不支持（viem 会退回逐项填充）；其余未知方法一律 -32601。
  */
-function portalChain({ chainId = sdk.CHAIN_ID, chainIdAt = () => chainId } = {}) {
+function portalChain({ chainId = sdk.CHAIN_ID, chainIdAt = () => chainId, from = CREATOR } = {}) {
   const calls = []
   let chainIdCalls = 0
+  let receiptFrom = from
   const provider = {
     async request({ method, params = [] }) {
       calls.push({ method, params })
@@ -74,17 +77,20 @@ function portalChain({ chainId = sdk.CHAIN_ID, chainIdAt = () => chainId } = {})
         case 'eth_gasPrice': return '0x3b9aca00'
         case 'eth_estimateGas': return '0x7a120'
         case 'eth_call': {
-          const [{ to, from, data }] = params
+          const [{ to, from: caller, data }] = params
           assert.equal(getAddress(to), sdk.PORTAL)
           const { functionName, args } = decodeFunctionData({ abi: sdk.portalAbi, data })
           const out = (result) => encodeFunctionResult({ abi: sdk.portalAbi, functionName, result })
           if (functionName === 'predictToken') return out(sdk.predictToken(args[1], args[2]))
           if (functionName === 'fees') return out([FEE, 100, 2000, 0])
-          if (functionName === 'launch') return out([sdk.predictToken(getAddress(from), args[1]), LAUNCH_POOL])
+          if (functionName === 'launch') return out([sdk.predictToken(getAddress(caller), args[1]), LAUNCH_POOL])
           throw rpcError(3, 'execution reverted')
         }
         case 'eth_sendTransaction':
+          if (params[0]?.from) receiptFrom = getAddress(params[0].from)
+          return TX
         case 'eth_sendRawTransaction':
+          receiptFrom = await recoverTransactionAddress({ serializedTransaction: params[0] })
           return TX
         case 'eth_getTransactionReceipt':
           return {
@@ -92,7 +98,7 @@ function portalChain({ chainId = sdk.CHAIN_ID, chainIdAt = () => chainId } = {})
             transactionIndex: '0x0',
             blockHash: BLOCK_HASH,
             blockNumber: '0x10',
-            from: CREATOR.toLowerCase(),
+            from: receiptFrom.toLowerCase(),
             to: sdk.PORTAL.toLowerCase(),
             cumulativeGasUsed: '0x7a120',
             gasUsed: '0x7a120',
@@ -236,6 +242,279 @@ test('README 推荐配置（两个 client 都传 chain: robinhoodChain）照常�
   assert.ok(wrong.calls.every((c) => c.method === 'eth_chainId'), wrong.calls.map((c) => c.method).join(','))
 })
 
+// ---------------------------------------------------------------- R3：真实 waitForTransactionReceipt 回归测试（5+2 类）
+
+const EXPECTED_LAUNCH_DATA = encodeFunctionData({ abi: sdk.portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+const OTHER_CONTRACT = getAddress('0x9999999999999999999999999999999999999999')
+const REPLACEMENT_TX = `0x${'ef'.repeat(32)}`
+
+/**
+ * 构造完整支持 eth_getTransactionByHash / eth_getBlockByNumber(includeTransactions=true) /
+ * eth_getTransactionReceipt 的模拟链，用于驱动真实 viem waitForTransactionReceipt 的正常、revert、
+ * repriced、cancelled、replaced、超时全路径。
+ */
+function receiptScenarioChain({
+  scenario = 'success',
+  from = CREATOR,
+  replacementTx,
+  replacementStatus = '0x1',
+} = {}) {
+  const calls = []
+  let blockNum = 0x10n
+  const makeRpcTx = (hash, { to, value, input, blockHash = null, blockNumber = null, transactionIndex = null, gasPrice = '0x3b9aca00' }) => ({
+    hash,
+    nonce: '0x0',
+    blockHash,
+    blockNumber,
+    transactionIndex,
+    from: from.toLowerCase(),
+    to: to ? to.toLowerCase() : null,
+    value: numberToHex(value),
+    gas: '0x7a120',
+    gasPrice,
+    maxFeePerGas: gasPrice,
+    maxPriorityFeePerGas: gasPrice,
+    input,
+    type: '0x2',
+    chainId: numberToHex(sdk.CHAIN_ID),
+    v: '0x0',
+    r: `0x${'01'.repeat(32)}`,
+    s: `0x${'02'.repeat(32)}`,
+  })
+  const makeReceipt = (hash, { to, status }) => ({
+    transactionHash: hash,
+    transactionIndex: '0x0',
+    blockHash: BLOCK_HASH,
+    blockNumber: numberToHex(blockNum),
+    from: from.toLowerCase(),
+    to: to ? to.toLowerCase() : null,
+    cumulativeGasUsed: '0x7a120',
+    gasUsed: '0x7a120',
+    effectiveGasPrice: '0x3b9aca00',
+    contractAddress: null,
+    logs: [],
+    logsBloom: `0x${'00'.repeat(256)}`,
+    status,
+    type: '0x2',
+  })
+
+  const originalPendingTx = makeRpcTx(TX, { to: sdk.PORTAL, value: FEE, input: EXPECTED_LAUNCH_DATA })
+  const minedReplacement = replacementTx
+    ? makeRpcTx(REPLACEMENT_TX, {
+        ...replacementTx,
+        blockHash: BLOCK_HASH,
+        blockNumber: '0x11',
+        transactionIndex: '0x0',
+        gasPrice: '0x77359400',
+      })
+    : null
+
+  const provider = {
+    async request({ method, params = [] }) {
+      calls.push({ method, params })
+      switch (method) {
+        case 'eth_chainId': return numberToHex(sdk.CHAIN_ID)
+        case 'eth_blockNumber': {
+          if (scenario === 'replacement' || scenario === 'timeout') blockNum += 1n
+          return numberToHex(blockNum)
+        }
+        case 'eth_getBlockByNumber': {
+          const [, includeTransactions] = params
+          if (scenario === 'replacement' && includeTransactions && minedReplacement) {
+            return { ...BLOCK_JSON, number: numberToHex(blockNum), transactions: [minedReplacement] }
+          }
+          return { ...BLOCK_JSON, number: numberToHex(blockNum), transactions: [] }
+        }
+        case 'eth_getTransactionCount': return '0x0'
+        case 'eth_maxPriorityFeePerGas': return '0x3b9aca00'
+        case 'eth_gasPrice': return '0x3b9aca00'
+        case 'eth_estimateGas': return '0x7a120'
+        case 'eth_call': {
+          const [{ to, from: caller, data }] = params
+          assert.equal(getAddress(to), sdk.PORTAL)
+          const { functionName, args } = decodeFunctionData({ abi: sdk.portalAbi, data })
+          const out = (result) => encodeFunctionResult({ abi: sdk.portalAbi, functionName, result })
+          if (functionName === 'predictToken') return out(sdk.predictToken(args[1], args[2]))
+          if (functionName === 'fees') return out([FEE, 100, 2000, 0])
+          if (functionName === 'launch') return out([sdk.predictToken(getAddress(caller), args[1]), LAUNCH_POOL])
+          throw rpcError(3, 'execution reverted')
+        }
+        case 'eth_sendTransaction':
+        case 'eth_sendRawTransaction':
+          return TX
+        case 'eth_getTransactionByHash': {
+          if (params[0].toLowerCase() === TX.toLowerCase()) return originalPendingTx
+          if (minedReplacement && params[0].toLowerCase() === REPLACEMENT_TX.toLowerCase()) return minedReplacement
+          return null
+        }
+        case 'eth_getTransactionReceipt': {
+          const hash = params[0].toLowerCase()
+          if (scenario === 'success' && hash === TX.toLowerCase()) {
+            return makeReceipt(TX, { to: sdk.PORTAL, status: '0x1' })
+          }
+          if (scenario === 'reverted' && hash === TX.toLowerCase()) {
+            return makeReceipt(TX, { to: sdk.PORTAL, status: '0x0' })
+          }
+          if (scenario === 'replacement' && minedReplacement && hash === REPLACEMENT_TX.toLowerCase()) {
+            return makeReceipt(REPLACEMENT_TX, { to: replacementTx.to, status: replacementStatus })
+          }
+          return null
+        }
+        default:
+          throw rpcError(-32601, `the method ${method} does not exist/is not available`)
+      }
+    },
+  }
+  return { provider, calls }
+}
+
+test('真实 waitForTransactionReceipt ①：正常成交返回原 txHash 与推导出的 token/pool', async () => {
+  const chain = receiptScenarioChain({ scenario: 'success' })
+  const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  const r = await sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } })
+  assert.equal(r.txHash, TX)
+  assert.equal(r.token, sdk.predictToken(CREATOR, SALT))
+  assert.equal(r.pool, LAUNCH_POOL)
+  assert.equal(r.salt, SALT)
+})
+
+test('真实 waitForTransactionReceipt ②：链上 revert 抛 LaunchError，保留原 txHash 与 salt', async () => {
+  const chain = receiptScenarioChain({ scenario: 'reverted' })
+  const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  await assert.rejects(
+    sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } }),
+    (e) => {
+      assert.ok(e instanceof sdk.LaunchError)
+      assert.match(e.message, /reverted/)
+      assert.equal(e.txHash, TX)
+      assert.equal(e.salt, SALT)
+      assert.equal(e.predictedToken, sdk.predictToken(CREATOR, SALT))
+      assert.equal(e.phase, 'confirm')
+      return true
+    },
+  )
+})
+
+test('真实 waitForTransactionReceipt ③：repriced 加速（同一发币成功）→ 返回最终上链的新 receipt.transactionHash', async () => {
+  const chain = receiptScenarioChain({
+    scenario: 'replacement',
+    replacementTx: { to: sdk.PORTAL, value: FEE, input: EXPECTED_LAUNCH_DATA },
+  })
+  const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  const r = await sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } })
+  assert.equal(r.txHash, REPLACEMENT_TX, '加速后必须返回最终上链的新哈希，不能返回作废的旧哈希')
+  assert.notEqual(r.txHash, TX)
+  assert.equal(r.token, sdk.predictToken(CREATOR, SALT))
+  assert.equal(r.pool, LAUNCH_POOL)
+  assert.equal(r.salt, SALT)
+})
+
+test('真实 waitForTransactionReceipt ④：cancelled 取消（0 ETH 自转成功）→ 必须抛 LaunchError，绝不报成功', async () => {
+  const chain = receiptScenarioChain({
+    scenario: 'replacement',
+    replacementTx: { to: CREATOR, value: 0n, input: '0x' },
+  })
+  const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  await assert.rejects(
+    sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } }),
+    (e) => {
+      assert.ok(e instanceof sdk.LaunchError)
+      assert.match(e.message, /cancelled/)
+      assert.ok(e.message.includes(TX) && e.message.includes(REPLACEMENT_TX))
+      assert.equal(e.txHash, TX)
+      assert.equal(e.replacementHash, REPLACEMENT_TX)
+      assert.equal(e.salt, SALT)
+      assert.equal(e.predictedToken, sdk.predictToken(CREATOR, SALT))
+      assert.equal(e.phase, 'confirm')
+      return true
+    },
+  )
+})
+
+test('真实 waitForTransactionReceipt ⑤：replaced 改用途（调用其他合约或 Portal 其他 calldata 成功）→ 必须抛 LaunchError，绝不报成功', async () => {
+  const differentLaunchData = encodeFunctionData({
+    abi: sdk.portalAbi,
+    functionName: 'launch',
+    args: [sdk.instantParams({ name: 'Hijacked', symbol: 'HIJ' }), SALT],
+  })
+  for (const [label, replacementTx] of [
+    ['调用其他合约', { to: OTHER_CONTRACT, value: 0n, input: '0xa9059cbb' }],
+    ['调用同 Portal 但不同 calldata', { to: sdk.PORTAL, value: FEE, input: differentLaunchData }],
+  ]) {
+    const chain = receiptScenarioChain({ scenario: 'replacement', replacementTx })
+    const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+    const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+    await assert.rejects(
+      sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } }),
+      (e) => {
+        assert.ok(e instanceof sdk.LaunchError, label)
+        assert.match(e.message, /replaced by a different transaction/, label)
+        assert.equal(e.txHash, TX, label)
+        assert.equal(e.replacementHash, REPLACEMENT_TX, label)
+        assert.equal(e.salt, SALT, label)
+        assert.equal(e.predictedToken, sdk.predictToken(CREATOR, SALT), label)
+        assert.equal(e.phase, 'confirm', label)
+        return true
+      },
+    )
+  }
+})
+
+test('真实 waitForTransactionReceipt ⑥：广播后 onProgress 抛错仍正常等回执并返回最终结果', async () => {
+  const chain = receiptScenarioChain({
+    scenario: 'replacement',
+    replacementTx: { to: sdk.PORTAL, value: FEE, input: EXPECTED_LAUNCH_DATA },
+  })
+  const publicClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  const seen = []
+  const r = await sdk.launch({
+    publicClient,
+    walletClient,
+    params: PARAMS,
+    options: {
+      salt: SALT,
+      onProgress(msg) {
+        seen.push(msg)
+        if (msg.startsWith('Waiting') || msg.startsWith('Transaction repriced')) {
+          throw new Error('user progress callback exploded')
+        }
+      },
+    },
+  })
+  assert.equal(r.txHash, REPLACEMENT_TX)
+  assert.equal(r.token, sdk.predictToken(CREATOR, SALT))
+  assert.ok(seen.includes('Waiting for confirmation'))
+  assert.ok(seen.some((m) => m.startsWith('Transaction repriced')))
+})
+
+test('真实 waitForTransactionReceipt ⑦：等待回执超时抛 LaunchError，完整保留原 txHash、salt 与超时 cause', async () => {
+  const chain = receiptScenarioChain({ scenario: 'timeout' })
+  const baseClient = createPublicClient({ chain: sdk.robinhoodChain, transport: transportOf(chain), pollingInterval: 10 })
+  // 仍执行真实 viem waitForTransactionReceipt，只是将测试超时缩至 80ms 以触发真实 WaitForTransactionReceiptTimeoutError
+  const publicClient = baseClient.extend(() => ({
+    waitForTransactionReceipt: (args) => viemWaitForTransactionReceipt(baseClient, { ...args, timeout: 80, pollingInterval: 10 }),
+  }))
+  const walletClient = createWalletClient({ account: CREATOR, chain: sdk.robinhoodChain, transport: transportOf(chain) })
+  await assert.rejects(
+    sdk.launch({ publicClient, walletClient, params: PARAMS, options: { salt: SALT } }),
+    (e) => {
+      assert.ok(e instanceof sdk.LaunchError)
+      assert.equal(e.txHash, TX)
+      assert.equal(e.salt, SALT)
+      assert.equal(e.predictedToken, sdk.predictToken(CREATOR, SALT))
+      assert.equal(e.phase, 'confirm')
+      assert.ok(e.message.includes(TX) && e.message.includes(SALT))
+      assert.equal(e.cause?.name, 'WaitForTransactionReceiptTimeoutError')
+      return true
+    },
+  )
+})
+
 // ---------------------------------------------------------------- M-02：observe() 失败归因（真实 http transport）
 
 const NVDA = getAddress('0xd0601CE157Db5bdC3162BbaC2a2C8aF5320D9EEC')
@@ -338,18 +617,36 @@ test('真实 http transport：正常路径 —— 主网实测读数下 activeWe
   }, { transport: () => ({}) })
 })
 
-const CONTRACT_REVERTS = [
+const OLD_CONTRACT_REVERTS = [
   ['revert OLD（code 3 + Error(string) 数据）', () => ({ error: { code: 3, message: 'execution reverted: OLD', data: OLD_DATA } }), /reverted with "OLD"/],
-  ['revert 没有数据（code 3）', () => ({ error: { code: 3, message: 'execution reverted' } }), /observe\(\) reverted/],
-  ['HTTP 500 但正文是 JSON-RPC revert', () => ({ status: 500, json: { error: { code: 3, message: 'execution reverted: OLD', data: OLD_DATA } } }), /reverted with "OLD"/],
+  ['HTTP 500 但正文是 JSON-RPC revert OLD（兼容 viem 2.57+ RpcRequestError.status）', () => ({ status: 500, json: { error: { code: 3, message: 'execution reverted: OLD', data: OLD_DATA } } }), /reverted with "OLD"/],
 ]
-for (const [name, observe, extra] of CONTRACT_REVERTS) {
+for (const [name, observe, extra] of OLD_CONTRACT_REVERTS) {
   test(`真实 http transport：observe ${name} —— 按观测历史不够处理（给扩容 / 缩短窗口的出路）`, async () => {
     await withQuoteServer(observe, async (client) => {
       await assert.rejects(sdk.stockMagnitude(client, NVDA, { tiers: [500] }), (e) => {
         assert.match(e.message, /cannot report a 300s TWAP \(observation cardinality 30000\)/)
         assert.match(e.message, extra)
         assert.match(e.message, /increaseObservationCardinalityNext/)
+        assert.match(e.message, /shorter twapSeconds/)
+        assert.equal(sdk.isContractRevert(e.cause), true)
+        return true
+      })
+    }, { transport: () => ({}) })
+  })
+}
+
+const NON_OLD_CONTRACT_REVERTS = [
+  ['revert 没有数据（code 3 无原因）', () => ({ error: { code: 3, message: 'execution reverted' } }), /observe\(\) reverted/],
+  ['HTTP 500 JSON-RPC revert（无 OLD 原因）', () => ({ status: 500, json: { error: { code: 3, message: 'execution reverted' } } }), /observe\(\) reverted/],
+]
+for (const [name, observe, extra] of NON_OLD_CONTRACT_REVERTS) {
+  test(`真实 http transport：observe ${name} —— 仍拒绝报价，但不误导性建议缩短 twapSeconds`, async () => {
+    await withQuoteServer(observe, async (client) => {
+      await assert.rejects(sdk.stockMagnitude(client, NVDA, { tiers: [500] }), (e) => {
+        assert.match(e.message, /cannot report a 300s TWAP \(observation cardinality 30000\)/)
+        assert.match(e.message, extra)
+        assert.doesNotMatch(e.message, /increaseObservationCardinalityNext|shorter twapSeconds|oracle history does not cover/)
         assert.equal(sdk.isContractRevert(e.cause), true)
         return true
       })
@@ -360,6 +657,8 @@ for (const [name, observe, extra] of CONTRACT_REVERTS) {
 const TRANSPORT_FAILURES = [
   ['HTTP 429（纯文本）', () => ({ status: 429, body: 'Too Many Requests' }), /HTTP 429/, 'HttpRequestError'],
   ['HTTP 429（JSON-RPC -32005 限流）', () => ({ status: 429, json: { error: { code: -32005, message: 'rate limit exceeded' } } }), /rate limit exceeded/, 'LimitExceededRpcError'],
+  ['HTTP 500（纯文本，无 JSON-RPC revert 证据）', () => ({ status: 500, body: 'Internal Server Error' }), /HTTP 500/, 'HttpRequestError'],
+  ['HTTP 500（JSON-RPC -32603 节点内部错误）', () => ({ status: 500, json: { error: { code: -32603, message: 'internal server error' } } }), /internal server error/, 'InternalRpcError'],
   ['HTTP 502', () => ({ status: 502, body: 'Bad Gateway' }), /HTTP 502/, 'HttpRequestError'],
   ['超时', () => ({ hang: true }), /timed out/i, 'TimeoutError'],
   ['节点断连（socket 被关）', () => ({ destroy: true }), /./, 'HttpRequestError'],
