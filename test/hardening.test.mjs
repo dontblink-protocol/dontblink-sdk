@@ -67,6 +67,7 @@ function launchClients({
   receiptOverride,
   onWait,
   launchesRecord,
+  getTransaction,
 } = {}) {
   const calls = []
   const publicClient = {
@@ -77,6 +78,7 @@ function launchClients({
       if (req.functionName === 'predictToken') return predicted
       if (req.functionName === 'fees') return [fee, 100, 2000, 0]
       if (req.functionName === 'launches') {
+        publicClient.lastLaunchesReq = req
         if (launchesRecord) return launchesRecord
         return [CREATOR, ZERO, LAUNCH_POOL, 1n, 0n, 10000, 1, 0, 0n, 0, true]
       }
@@ -92,6 +94,7 @@ function launchClients({
       if (onWait) return await onWait(args)
       return { transactionHash: args.hash, status, to: PORTAL, from: CREATOR, ...receiptOverride }
     },
+    ...(getTransaction ? { getTransaction: async (args) => { calls.push('getTransaction'); return await getTransaction(args) } } : {}),
   }
   const walletClient = {
     chain: walletChain,
@@ -277,6 +280,215 @@ test('launch: 替换校验 —— cancelled / replaced 改目标或 calldata / v
     },
   })
   await assert.rejects(run(fallbackMissing), (e) => e instanceof LaunchError && /different transaction/.test(e.message))
+})
+
+test('launch R4 ①：替代交易缺 input 时优先 getTransaction 补查；兜底查 PORTAL.launches(token) 带 blockNumber 且全字段核对冲突即拒绝', async () => {
+  const newTx = `0x${'cd'.repeat(32)}`
+  const otherPool = getAddress('0x8888888888888888888888888888888888888888')
+  const otherQuote = getAddress('0x7777777777777777777777777777777777777777')
+  const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+  const otherInput = encodeFunctionData({
+    abi: portalAbi,
+    functionName: 'launch',
+    args: [instantParams({ name: 'Hijacked', symbol: 'HIJ' }), SALT],
+  })
+
+  // 1) getTransaction 补查拿到完整匹配字段 → 直接通过，无需再查 launches
+  const viaGetTxOk = launchClients({
+    getTransaction: async () => ({ hash: newTx, to: PORTAL, from: CREATOR, input: expectedInput, value: FEE }),
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 123n }
+      onReplaced({ reason: 'repriced', transaction: { hash: newTx, to: PORTAL }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  assert.equal((await run(viaGetTxOk)).txHash, newTx)
+  assert.ok(viaGetTxOk.calls.includes('getTransaction'))
+  assert.ok(!viaGetTxOk.calls.includes('read:launches'))
+
+  // 2) getTransaction 补查发现 input 冲突 → 直接抛 LaunchError，绝不进入 launches 兜底
+  const viaGetTxBad = launchClients({
+    getTransaction: async () => ({ hash: newTx, to: PORTAL, from: CREATOR, input: otherInput, value: FEE }),
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 123n }
+      onReplaced({ reason: 'replaced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  await assert.rejects(run(viaGetTxBad), (e) => e instanceof LaunchError && e.txHash === TX && e.replacementHash === newTx)
+  assert.ok(!viaGetTxBad.calls.includes('read:launches'))
+
+  // 3) 缺 input 且无 getTransaction → 查 PORTAL.launches(token) 必须传 blockNumber，且允许原生 ETH 发币链上 quote 为 WETH
+  const wethQuoteOk = launchClients({
+    launchesRecord: [CREATOR, WETH, LAUNCH_POOL, 1n, 0n, 10000, 1, Mode.Instant, 0n, 0, true],
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 456n }
+      onReplaced({ reason: 'repriced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+      return receipt
+    },
+  })
+  assert.equal((await run(wethQuoteOk)).txHash, newTx)
+  assert.equal(wethQuoteOk.publicClient.lastLaunchesReq.blockNumber, 456n)
+
+  // 4) PORTAL.launches(token) 任一核心字段冲突（pool / quote / poolFee / version / mode）→ 必须抛 LaunchError
+  for (const [label, launchesRecord] of [
+    ['pool 冲突', [CREATOR, ZERO, otherPool, 1n, 0n, 10000, 1, Mode.Instant, 0n, 0, true]],
+    ['quote 冲突（非 ETH/WETH）', [CREATOR, otherQuote, LAUNCH_POOL, 1n, 0n, 10000, 1, Mode.Instant, 0n, 0, true]],
+    ['poolFee 冲突', [CREATOR, ZERO, LAUNCH_POOL, 1n, 0n, 3000, 1, Mode.Instant, 0n, 0, true]],
+    ['version 冲突', [CREATOR, ZERO, LAUNCH_POOL, 1n, 0n, 10000, 2, Mode.Instant, 0n, 0, true]],
+    ['mode 冲突', [CREATOR, ZERO, LAUNCH_POOL, 1n, 0n, 10000, 1, Mode.Curve, 0n, 0, true]],
+  ]) {
+    const c = launchClients({
+      launchesRecord,
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 789n }
+        onReplaced({ reason: 'replaced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+        return receipt
+      },
+    })
+    await assert.rejects(
+      run(c),
+      (e) => {
+        assert.ok(e instanceof LaunchError, label)
+        assert.equal(e.txHash, TX, label)
+        assert.equal(e.replacementHash, newTx, label)
+        assert.equal(e.salt, SALT, label)
+        assert.equal(e.predictedToken, PREDICTED, label)
+        assert.equal(e.phase, 'confirm', label)
+        return true
+      },
+      label,
+    )
+    assert.equal(c.publicClient.lastLaunchesReq.blockNumber, 789n, label)
+  }
+
+  // 5) 非 ETH 计价（如 NVDA）：链上 quote 必须精确等于 params.quote，ZERO 或 WETH 均拒绝
+  const stockParams = stockQuotedParams({ name: 'Stock', symbol: 'STK', quote: NVDA, startTickMagnitude: 174_000 })
+  for (const badQuote of [ZERO, WETH, otherQuote]) {
+    const c = launchClients({
+      launchesRecord: [CREATOR, badQuote, LAUNCH_POOL, 1n, 0n, 10000, 1, Mode.Instant, 0n, 0, true],
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR, blockNumber: 900n }
+        onReplaced({ reason: 'replaced', transaction: { hash: newTx, to: PORTAL, from: CREATOR }, transactionReceipt: receipt })
+        return receipt
+      },
+    })
+    await assert.rejects(run(c, { params: stockParams }), LaunchError)
+  }
+})
+
+test('launch R4 ②：onReplaced 报告替换号 B 但回执哈希为 C → 抛 LaunchError 并列出 A/B/C', async () => {
+  const hashB = `0x${'bb'.repeat(32)}`
+  const hashC = `0x${'cc'.repeat(32)}`
+  const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+  const c = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: hashC, status: 'success', to: PORTAL, from: CREATOR }
+      onReplaced({
+        reason: 'repriced',
+        transaction: { hash: hashB, to: PORTAL, from: CREATOR, input: expectedInput, value: FEE },
+        transactionReceipt: receipt,
+      })
+      return receipt
+    },
+  })
+  await assert.rejects(run(c), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /replacement hash mismatch/)
+    assert.ok(e.message.includes(TX), '包含原号 A')
+    assert.ok(e.message.includes(hashB), '包含替代号 B')
+    assert.ok(e.message.includes(hashC), '包含冲突回执号 C')
+    assert.equal(e.txHash, TX)
+    assert.equal(e.replacementHash, hashB)
+    assert.equal(e.salt, SALT)
+    assert.equal(e.predictedToken, PREDICTED)
+    assert.equal(e.phase, 'confirm')
+    return true
+  })
+})
+
+test('launch R4 ③：receipt.from 缺失且无其他可核 from → 抛 LaunchError；有 getTransaction 核实为 creator 则放行', async () => {
+  // 非替换路径：receipt.from 缺失且无 getTransaction → 拒绝
+  const missingNoLookup = launchClients({ receiptOverride: { from: undefined } })
+  await assert.rejects(run(missingNoLookup), (e) => {
+    assert.ok(e instanceof LaunchError)
+    assert.match(e.message, /target\/sender mismatch or unverifiable/)
+    assert.equal(e.txHash, TX)
+    assert.equal(e.salt, SALT)
+    return true
+  })
+
+  // 非替换路径：receipt.from 缺失但 getTransaction 返回 creator → 通过
+  const missingVerified = launchClients({
+    receiptOverride: { from: undefined },
+    getTransaction: async () => ({ hash: TX, to: PORTAL, from: CREATOR }),
+  })
+  assert.equal((await run(missingVerified)).txHash, TX)
+  assert.ok(missingVerified.calls.includes('getTransaction'))
+
+  // 非替换路径：receipt.from 缺失且 getTransaction 返回他人 → 拒绝
+  const other = getAddress('0x9999999999999999999999999999999999999999')
+  const missingWrongSender = launchClients({
+    receiptOverride: { from: undefined },
+    getTransaction: async () => ({ hash: TX, to: PORTAL, from: other }),
+  })
+  await assert.rejects(run(missingWrongSender), LaunchError)
+
+  // 替换路径：receipt.from 和 replaced.transaction.from 同时缺失且无 getTransaction → 拒绝
+  const newTx = `0x${'cd'.repeat(32)}`
+  const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+  const replacedMissingFrom = launchClients({
+    onWait: ({ onReplaced }) => {
+      const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: undefined }
+      onReplaced({
+        reason: 'repriced',
+        transaction: { hash: newTx, to: PORTAL, from: undefined, input: expectedInput, value: FEE },
+        transactionReceipt: receipt,
+      })
+      return receipt
+    },
+  })
+  await assert.rejects(run(replacedMissingFrom), LaunchError)
+})
+
+test('launch R4 ④：async onProgress 抛错（rejected Promise）不触发 unhandledRejection 且正常拿到最终回执', async () => {
+  const unhandled = []
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const newTx = `0x${'dd'.repeat(32)}`
+    const expectedInput = encodeFunctionData({ abi: portalAbi, functionName: 'launch', args: [PARAMS, SALT] })
+    const seen = []
+    const c = launchClients({
+      onWait: ({ onReplaced }) => {
+        const receipt = { transactionHash: newTx, status: 'success', to: PORTAL, from: CREATOR }
+        onReplaced({
+          reason: 'repriced',
+          transaction: { hash: newTx, to: PORTAL, from: CREATOR, input: expectedInput, value: FEE },
+          transactionReceipt: receipt,
+        })
+        return receipt
+      },
+    })
+    const r = await run(c, {
+      options: {
+        async onProgress(msg) {
+          seen.push(msg)
+          await Promise.resolve()
+          throw new Error(`async boom on: ${msg}`)
+        },
+      },
+    })
+    // 给微任务与事件循环一拍，确保任何未吸收的 rejection 都会暴露出来
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(r.txHash, newTx)
+    assert.equal(r.token, PREDICTED)
+    assert.ok(seen.includes('Waiting for confirmation'))
+    assert.ok(seen.some((m) => m.startsWith('Transaction repriced')))
+    assert.deepEqual(unhandled, [], '绝不能触发 unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
 })
 
 test('launch: 广播后 onProgress 抛错不中断等回执；waitForTransactionReceipt 失败抛 LaunchError 保留 txHash/salt', async () => {

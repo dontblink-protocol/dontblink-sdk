@@ -26,6 +26,8 @@ import {
   isBytes32Hex,
   robinhoodChain,
   VANITY_SUFFIX,
+  WETH,
+  ZERO,
   type LaunchParams,
 } from './core.js'
 
@@ -139,7 +141,24 @@ export async function launch(args: {
 }): Promise<LaunchResult> {
   const { publicClient, walletClient, params } = args
   const o = args.options ?? {}
-  const say = o.onProgress ?? (() => {})
+  const rawSay = o.onProgress
+  // 任何阶段的用户进度回调（同步抛错或返回被拒绝的 Promise）都必须隔离，
+  // 既不阻塞主流程、不触发 unhandledRejection，也绝不在广播后中断回执等待或丢掉 txHash。
+  const safeSay = (msg: string) => {
+    if (!rawSay) return
+    try {
+      const ret: unknown = rawSay(msg)
+      if (
+        ret != null &&
+        (typeof ret === 'object' || typeof ret === 'function') &&
+        typeof (ret as { then?: unknown }).then === 'function'
+      ) {
+        ;(ret as PromiseLike<unknown>).then(undefined, () => {})
+      }
+    } catch {
+      // ignore user progress callback errors
+    }
+  }
 
   const account = walletClient.account
   if (!account) throw new Error('walletClient has no account — pass one when you create it')
@@ -187,21 +206,21 @@ export async function launch(args: {
   if (salt !== undefined) {
     predicted = predictToken(creator, salt)
   } else {
-    say(`Mining a …${o.vanitySuffix ?? VANITY_SUFFIX} address`)
+    safeSay(`Mining a …${o.vanitySuffix ?? VANITY_SUFFIX} address`)
     const mined = mineVanitySalt(creator, {
       suffix: o.vanitySuffix,
       budgetMs: o.vanityBudgetMs,
-      onProgress: (n) => say(`  ${(n / 1000).toFixed(0)}k tries…`),
+      onProgress: (n) => safeSay(`  ${(n / 1000).toFixed(0)}k tries…`),
     })
     salt = mined.salt
     predicted = mined.address
     vanity = mined.vanity
-    if (!vanity) say('  budget spent — falling back to a random salt (launch still works)')
+    if (!vanity) safeSay('  budget spent — falling back to a random salt (launch still works)')
   }
 
   // 2) 自证：本地推导和合约必须一致，否则币会发到别的地址上
   if (o.verify !== false) {
-    say('Verifying the predicted address against the contract')
+    safeSay('Verifying the predicted address against the contract')
     await verifyOnChain(publicClient, creator, salt, predicted)
   }
 
@@ -221,7 +240,7 @@ export async function launch(args: {
   }
 
   // 4) 先模拟。参数错了要在这里炸，而不是花完 gas 才发现。
-  say('Simulating')
+  safeSay('Simulating')
   const { request, result } = await publicClient.simulateContract({
     address: PORTAL,
     abi: portalAbi,
@@ -247,17 +266,8 @@ export async function launch(args: {
     args: [params, salt],
   })
 
-  say('Signing')
+  safeSay('Signing')
   const txHash = await walletClient.writeContract({ ...request, account, chain })
-
-  // 交易已广播：后续的日志回调必须隔离，绝不能因用户 onProgress 抛错跳过回执等待或丢掉 txHash。
-  const safeSay = (msg: string) => {
-    try {
-      say(msg)
-    } catch {
-      // ignore user progress callback errors after broadcast
-    }
-  }
   safeSay('Waiting for confirmation')
 
   type ReplacementEvent = {
@@ -296,6 +306,7 @@ export async function launch(args: {
   }
 
   const finalTxHash = receipt.transactionHash
+  const reportedReplacementHash = replaced?.transaction?.hash
   const isDifferentHash = finalTxHash.toLowerCase() !== txHash.toLowerCase()
   const replacementHash = isDifferentHash ? finalTxHash : undefined
 
@@ -313,45 +324,130 @@ export async function launch(args: {
 
   // 2. 钱包取消交易（如 0 ETH 自转成功）—— 绝不能把预先模拟的地址当成发币成功返回。
   if (replaced?.reason === 'cancelled') {
+    const cancelHash = reportedReplacementHash ?? finalTxHash
+    const conflictNote =
+      reportedReplacementHash && finalTxHash.toLowerCase() !== reportedReplacementHash.toLowerCase()
+        ? ` (receipt hash ${finalTxHash})`
+        : ''
     throw new LaunchError(
-      `launch transaction ${txHash} was cancelled by replacement transaction ${finalTxHash} (salt: ${salt}) — ` +
+      `launch transaction ${txHash} was cancelled by replacement transaction ${cancelHash}${conflictNote} (salt: ${salt}) — ` +
         `no token was launched.`,
-      { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+      { txHash, replacementHash: cancelHash, salt, predictedToken: expectedToken, phase: 'confirm' },
     )
   }
 
-  const receiptToMatches = receipt.to != null && getAddress(receipt.to) === expectedPortal
-  const receiptFromMatches = receipt.from == null || getAddress(receipt.from) === creator
+  // 3. onReplaced 报告的替换交易号（B）与回执交易号（C）必须一致。
+  if (reportedReplacementHash && finalTxHash.toLowerCase() !== reportedReplacementHash.toLowerCase()) {
+    throw new LaunchError(
+      `launch transaction ${txHash} replacement hash mismatch: onReplaced reported ${reportedReplacementHash}, ` +
+        `but receipt returned ${finalTxHash} (salt: ${salt}) — refusing to report success.`,
+      { txHash, replacementHash: reportedReplacementHash, salt, predictedToken: expectedToken, phase: 'confirm' },
+    )
+  }
 
-  // 3. 若发生了同 nonce 替换（replaced / repriced），校验最终成交的确实是同一笔发币交易。
+  type TxFields = {
+    to?: Address | null
+    from?: Address | null
+    input?: Hex
+    value?: bigint
+  }
+  let fetchedTx: TxFields | null | undefined
+  const loadFinalTx = async (): Promise<TxFields | null> => {
+    if (fetchedTx !== undefined) return fetchedTx
+    if (typeof publicClient.getTransaction !== 'function') {
+      fetchedTx = null
+      return null
+    }
+    try {
+      const tx = await publicClient.getTransaction({ hash: finalTxHash })
+      fetchedTx = tx ? { to: tx.to, from: tx.from, input: tx.input, value: tx.value } : null
+    } catch {
+      fetchedTx = null
+    }
+    return fetchedTx
+  }
+
+  const receiptToMatches = receipt.to != null && getAddress(receipt.to) === expectedPortal
+  const receiptFromConflict = receipt.from != null && getAddress(receipt.from) !== creator
+
+  // 4. 若发生了同 nonce 替换（replaced / repriced），校验最终成交的确实是同一笔发币交易。
   if (replaced) {
     const rtx = replaced.transaction
-    const txToMatches = rtx?.to != null && getAddress(rtx.to) === expectedPortal
-    const txFromMatches = rtx?.from == null || getAddress(rtx.from) === creator
-    const txInputMatches = typeof rtx?.input === 'string' && rtx.input.toLowerCase() === expectedData.toLowerCase()
-    const txValueMatches = rtx?.value === value
+    const needsLookup =
+      rtx?.to == null ||
+      (receipt.from == null && rtx?.from == null) ||
+      rtx?.input == null ||
+      rtx?.value == null
+    const ltx = needsLookup ? await loadFinalTx() : null
 
-    let isSameLaunch =
-      receiptToMatches && receiptFromMatches && txToMatches && txFromMatches && txInputMatches && txValueMatches
+    const checkTo = (v: Address | null | undefined) => v != null && getAddress(v) === expectedPortal
+    const checkFrom = (v: Address | null | undefined) => v != null && getAddress(v) === creator
+    const checkInput = (v: Hex | undefined) => typeof v === 'string' && v.toLowerCase() === expectedData.toLowerCase()
+    const checkValue = (v: bigint | undefined) => v === value
 
     const hasExplicitConflict =
       !receiptToMatches ||
-      !receiptFromMatches ||
-      (rtx?.to !== undefined && !txToMatches) ||
-      (rtx?.from !== undefined && !txFromMatches) ||
-      (rtx?.input !== undefined && !txInputMatches) ||
-      (rtx?.value !== undefined && !txValueMatches)
+      receiptFromConflict ||
+      (rtx?.to !== undefined && !checkTo(rtx.to)) ||
+      (ltx?.to !== undefined && !checkTo(ltx.to)) ||
+      (rtx?.from !== undefined && !checkFrom(rtx.from)) ||
+      (ltx?.from !== undefined && !checkFrom(ltx.from)) ||
+      (rtx?.input !== undefined && !checkInput(rtx.input)) ||
+      (ltx?.input !== undefined && !checkInput(ltx.input)) ||
+      (rtx?.value !== undefined && !checkValue(rtx.value)) ||
+      (ltx?.value !== undefined && !checkValue(ltx.value))
 
-    if (!isSameLaunch && !hasExplicitConflict) {
+    const verifiedFrom = receipt.from ?? rtx?.from ?? ltx?.from
+    const hasVerifiedFrom = checkFrom(verifiedFrom)
+
+    const resolvedTo = rtx?.to ?? ltx?.to
+    const resolvedInput = rtx?.input ?? ltx?.input
+    const resolvedValue = rtx?.value ?? ltx?.value
+
+    let isSameLaunch =
+      !hasExplicitConflict &&
+      receiptToMatches &&
+      hasVerifiedFrom &&
+      checkTo(resolvedTo) &&
+      checkInput(resolvedInput) &&
+      checkValue(resolvedValue)
+
+    if (!isSameLaunch && !hasExplicitConflict && receiptToMatches && hasVerifiedFrom) {
       try {
         const launchRecord = (await publicClient.readContract({
           address: PORTAL,
           abi: portalAbi,
           functionName: 'launches',
           args: [expectedToken],
+          ...(receipt.blockNumber !== undefined ? { blockNumber: receipt.blockNumber } : {}),
         })) as readonly [Address, Address, Address, bigint, bigint, number, number, number, bigint, number, boolean]
-        const [launchCreator, , , , , , , , , , exists] = launchRecord
-        isSameLaunch = exists === true && getAddress(launchCreator) === creator
+        const [
+          launchCreator,
+          launchQuote,
+          launchPool,
+          ,
+          ,
+          launchPoolFee,
+          launchVersion,
+          launchMode,
+          ,
+          ,
+          exists,
+        ] = launchRecord
+        const expectedQuote = getAddress(params.quote)
+        const onchainQuote = getAddress(launchQuote)
+        const quoteMatches =
+          expectedQuote === ZERO
+            ? onchainQuote === ZERO || onchainQuote === getAddress(WETH)
+            : onchainQuote === expectedQuote
+        isSameLaunch =
+          exists === true &&
+          getAddress(launchCreator) === creator &&
+          getAddress(launchPool) === expectedPool &&
+          Number(launchPoolFee) === params.poolFee &&
+          Number(launchVersion) === params.version &&
+          Number(launchMode) === params.mode &&
+          quoteMatches
       } catch {
         isSameLaunch = false
       }
@@ -360,12 +456,12 @@ export async function launch(args: {
     if (!isSameLaunch) {
       throw new LaunchError(
         `launch transaction ${txHash} was ${replaced.reason} by a different transaction ${finalTxHash} ` +
-          `(not this Portal.launch call, salt: ${salt}) — no token was launched by this request.`,
+          `(not verified as this Portal.launch call, salt: ${salt}) — no token was launched by this request.`,
         { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
       )
     }
   } else {
-    // 4. 未触发替换事件时的基本一致性校验：哈希、目标合约与发送方必须一致。
+    // 5. 未触发替换事件时的基本一致性校验：哈希、目标合约（PORTAL）与可核实发送方（creator）必须一致。
     if (isDifferentHash) {
       throw new LaunchError(
         `receipt hash ${finalTxHash} does not match broadcast launch transaction ${txHash} (salt: ${salt}) ` +
@@ -373,10 +469,17 @@ export async function launch(args: {
         { txHash, replacementHash: finalTxHash, salt, predictedToken: expectedToken, phase: 'confirm' },
       )
     }
-    if (!receiptToMatches || !receiptFromMatches) {
+    let verifiedFrom: Address | null | undefined = receipt.from
+    if (verifiedFrom == null) {
+      const ltx = await loadFinalTx()
+      verifiedFrom = ltx?.from
+    }
+    const fromMatches = verifiedFrom != null && getAddress(verifiedFrom) === creator
+    if (!receiptToMatches || !fromMatches) {
       throw new LaunchError(
-        `launch transaction ${txHash} receipt target/sender mismatch (expected to=${expectedPortal}, from=${creator}; ` +
-          `got to=${receipt.to ?? 'null'}, from=${receipt.from ?? 'null'}, salt: ${salt}) — refusing to report success.`,
+        `launch transaction ${txHash} receipt target/sender mismatch or unverifiable ` +
+          `(expected to=${expectedPortal}, from=${creator}; got to=${receipt.to ?? 'null'}, ` +
+          `from=${verifiedFrom ?? 'missing'}, salt: ${salt}) — refusing to report success.`,
         { txHash, salt, predictedToken: expectedToken, phase: 'confirm' },
       )
     }

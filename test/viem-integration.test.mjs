@@ -5,6 +5,7 @@
 // 私钥每次现生成（generatePrivateKey），仓库里不放任何密钥。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import nodeHttp from 'node:http'
 import {
   createPublicClient,
@@ -490,6 +491,51 @@ test('真实 waitForTransactionReceipt ⑥：广播后 onProgress 抛错仍正�
   assert.equal(r.token, sdk.predictToken(CREATOR, SALT))
   assert.ok(seen.includes('Waiting for confirmation'))
   assert.ok(seen.some((m) => m.startsWith('Transaction repriced')))
+})
+
+test('真实 waitForTransactionReceipt ⑥b：async onProgress 拒绝在无全局 unhandledRejection 监听的独立 Node 进程中不崩溃且正常返回回执', () => {
+  const distUrl = new URL('../dist/index.js', import.meta.url).href
+  const script = `
+    import { launch, instantParams, PORTAL, CHAIN_ID, predictToken } from ${JSON.stringify(distUrl)};
+    const CREATOR = '0x1111111111111111111111111111111111111111';
+    const SALT = '0x' + '22'.repeat(32);
+    const TX = '0x' + 'ab'.repeat(32);
+    const POOL = '0x3333333333333333333333333333333333333333';
+    const predicted = predictToken(CREATOR, SALT);
+    const publicClient = {
+      async getChainId() { return CHAIN_ID; },
+      async readContract({ functionName }) {
+        if (functionName === 'predictToken') return predicted;
+        if (functionName === 'fees') return [2000000000000000n, 100, 2000, 0];
+        throw new Error(functionName);
+      },
+      async simulateContract(req) { return { request: req, result: [predicted, POOL] }; },
+      async waitForTransactionReceipt({ hash }) {
+        return { transactionHash: hash, status: 'success', to: PORTAL, from: CREATOR };
+      },
+    };
+    const walletClient = {
+      account: { address: CREATOR, type: 'json-rpc' },
+      async getChainId() { return CHAIN_ID; },
+      async writeContract() { return TX; },
+    };
+    const res = await launch({
+      publicClient,
+      walletClient,
+      params: instantParams({ name: 'AsyncTest', symbol: 'ASY' }),
+      options: {
+        salt: SALT,
+        async onProgress(msg) {
+          await Promise.resolve();
+          throw new Error('async progress rejected: ' + msg);
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    console.log(res.txHash);
+  `
+  const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' }).trim()
+  assert.equal(stdout, TX)
 })
 
 test('真实 waitForTransactionReceipt ⑦：等待回执超时抛 LaunchError，完整保留原 txHash、salt 与超时 cause', async () => {

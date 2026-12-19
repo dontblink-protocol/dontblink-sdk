@@ -194,11 +194,12 @@ Independently of that option, `launch` checks before it signs that both clients 
 Robinhood Chain (4663) — the `chain` they were created with, if any, and the chain id their
 RPC reports — that `params.version` is 1, that a salt you pass is 32 bytes of hex, and that
 the simulated launch returns the derived token address. After broadcasting, it isolates
-`onProgress` errors so receipt confirmation is never skipped, verifies the mined receipt
-succeeded against `PORTAL` from your account, and handles same-nonce replacements: a speed-up
-(`repriced`) of the same launch returns the final mined `receipt.transactionHash`, while a
-cancellation (`cancelled`), replacement with a different transaction (`replaced`), on-chain
-revert, or receipt wait failure throws a `LaunchError` carrying `txHash`, optional
+`onProgress` errors (both synchronous throws and rejected promises) so receipt confirmation
+is never skipped, verifies the mined receipt succeeded against `PORTAL` from a verified
+`creator` sender, and handles same-nonce replacements: a speed-up (`repriced`) of the same
+launch returns the final mined `receipt.transactionHash`, while a cancellation (`cancelled`),
+replacement with a different transaction (`replaced`), replacement/receipt hash mismatch,
+on-chain revert, or receipt wait failure throws a `LaunchError` carrying `txHash`, optional
 `replacementHash`, `salt`, `predictedToken`, and `phase: 'confirm'` so you can inspect the
 broadcast transaction before retrying.
 
