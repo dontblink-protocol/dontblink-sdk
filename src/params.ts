@@ -3,6 +3,10 @@
 // **这是 SDK 存在的主要理由。** `launch` 吃 21 个字段，其中几个是「填错了链上不会
 // revert、只会静默出错」的类型 —— 自己拼很容易中招。这里每个模式给一个构造器，
 // 把没人会去想的字段填成经过测试的值，调用方只覆盖自己真正要改的。
+//
+// **`mode` 由构造器决定，永远写在 `...i` 之后。** 输入里带的 mode（比如把
+// `instantParams(...)` 的结果整个展开进 `curveParams`）不会再把模式悄悄改掉 ——
+// 用哪个构造器，发的就是哪种模式。
 
 import { Mode, POOL_FEE, START_TICK_MAGNITUDE, ZERO, type LaunchParams } from './core.js'
 import type { Address } from 'viem'
@@ -45,7 +49,6 @@ export function instantParams(i: BaseInput & Partial<LaunchParams>): LaunchParam
     poolFee: POOL_FEE,
     startTickMagnitude: START_TICK_MAGNITUDE,
     windowDuration: 0,
-    mode: Mode.Instant,
     hardCap: 0n,
     capBps: 0,
     allocMode: 0,
@@ -55,6 +58,7 @@ export function instantParams(i: BaseInput & Partial<LaunchParams>): LaunchParam
     sellTaxBps: 0,
     ...base(i),
     ...i,
+    mode: Mode.Instant,
   }
 }
 
@@ -68,7 +72,6 @@ export function curveParams(i: BaseInput & Partial<LaunchParams>): LaunchParams 
   return {
     ...instantParams(i),
     mode: Mode.Curve,
-    ...i,
   }
 }
 
@@ -84,7 +87,6 @@ export function queueParams(
   return {
     ...instantParams(i),
     mode: Mode.Queue,
-    ...i,
   }
 }
 
@@ -111,6 +113,5 @@ export function stockQuotedParams(
   return {
     ...instantParams(i),
     mode: Mode.Instant,
-    ...i,
   }
 }

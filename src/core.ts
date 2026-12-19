@@ -1,6 +1,6 @@
 // 链上常量与地址推导。
 //
-// 这些值从前端 `ssi-launchpad-rh/web/src/lib/portal.ts` 抽出来，那一版的地址推导
+// 这些值与 dontblink 网站前端使用的是同一套，那一版的地址推导
 // **已对着主网 `predictToken` 逐盐核过三组**。本文件的 `predictToken()` 与它逐字节一致，
 // 并且 `mineVanitySalt()` 在返回之前可以（也建议）用 `verifyOnChain` 再问一次链。
 

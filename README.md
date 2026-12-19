@@ -57,6 +57,10 @@ Use the builder rather than assembling `LaunchParams` yourself. `launch` takes 2
 and several of them are the kind where a wrong value **does not revert** — it just
 produces a token that behaves differently than you meant.
 
+The builder decides the mode. Any other field can be overridden, but a `mode` in the
+input is ignored — spreading `instantParams(...)` into `curveParams` still gives you a
+curve launch.
+
 ---
 
 ## Priced in a stock
@@ -83,6 +87,32 @@ ten times away from where you meant, the chain accepts it without reverting, and
 find out from the chart. `stockMagnitude` reads the live tick of the stock's ETH pool
 and refuses outright if that pool is thinner than 1 WETH — a pool that shallow can be
 shoved by anyone willing to spend pocket change, and your opening price goes with it.
+
+WETH in the pool is not enough on its own. `stockMagnitude` also refuses:
+
+- a pool with no **active liquidity** at its current price (`pool.liquidity()` is zero) —
+  WETH parked in a range far from the price passes a balance check but does nothing to
+  stop the price being pushed;
+- a spot tick more than **200 ticks (~2%)** away from the pool's own **5-minute TWAP**
+  (`pool.observe`) — a price someone just pushed doesn't match the last five minutes;
+- a pool whose oracle history is too short to cover that window. It throws rather than
+  trusting a price it cannot check; wait for history, grow it with
+  `pool.increaseObservationCardinalityNext(n)`, or use a shorter window.
+
+All reads are pinned to one block, and the thresholds are adjustable:
+
+```ts
+const { magnitude, info } = await stockMagnitude(publicClient, NVDA, {
+  twapSeconds: 300,        // TWAP window; 0 turns the TWAP check off (not recommended)
+  maxTickDeviation: 200,   // max |spot − TWAP|, in ticks
+  minActiveLiquidity: 1n,  // minimum in-range liquidity
+})
+console.log(info.spotTick, info.twapTick, info.activeLiquidity, info.blockNumber)
+```
+
+The opening price is still computed from the spot tick — the same number the website
+computes — and the TWAP only vetoes it. These checks stop a quick push of the price; they
+do not stop someone willing to hold it off-market for the whole window against arbitrage.
 
 There is no published Chainlink feed for these assets on this chain (checked
 2026-08-19), so the pool *is* the price. That is also why only a few stocks are
@@ -132,6 +162,11 @@ contract differing by a single byte means your token lands somewhere else — an
 you have already paid. Skip it with `options: { verify: false }` if you are batching and
 have already verified once.
 
+Independently of that option, `launch` checks before it signs that both clients are on
+Robinhood Chain (4663), that `params.version` is 1, and that the simulated launch returns
+the derived token address. After broadcasting it throws if the transaction was mined but
+reverted, instead of returning a token that does not exist.
+
 ---
 
 ## Reference
@@ -157,6 +192,15 @@ an address came about. `pool` is the zero address for a curve launch until it gr
 **Fees.** The launch fee is read from the contract at call time; the SDK sends exactly
 that and nothing more. Sending extra ETH does not buy you the first trade — the contract
 refunds the surplus. A first buy is a separate transaction after the launch.
+
+Because the fee is read live from an upgradeable proxy (through whatever RPC you gave
+it), cap it with `maxLaunchFee` (wei). If the fee comes back higher, `launch` throws
+before signing:
+
+```ts
+import { parseEther } from 'viem'
+await launch({ publicClient, walletClient, params, options: { maxLaunchFee: parseEther('0.01') } })
+```
 
 ---
 

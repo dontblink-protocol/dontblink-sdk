@@ -8,7 +8,7 @@
 // 替用户签名会突然多出一个「你得信我们不乱来」的环节。
 
 import { getAddress, type Address, type Hash, type PublicClient, type WalletClient } from 'viem'
-import { PORTAL, portalAbi, predictToken, mineVanitySalt, verifyOnChain, VANITY_SUFFIX, type LaunchParams } from './core.js'
+import { CHAIN_ID, PORTAL, portalAbi, predictToken, mineVanitySalt, verifyOnChain, VANITY_SUFFIX, type LaunchParams } from './core.js'
 
 export * from './core.js'
 export * from './params.js'
@@ -39,6 +39,13 @@ export type LaunchOptions = {
    * 那种错误的表现是币发到了另一个地址上，而钱已经花了。
    */
   verify?: boolean
+  /**
+   * 愿意付的发行费上限（wei）。链上读到的发行费超过它，就在签名之前拒绝。
+   *
+   * 发行费是每次调用时从 Portal 现读的，而 Portal 是可升级代理 —— 费率可能突变，
+   * RPC 也可能出错或作恶。设了上限，最坏情况是一次报错，而不是签出一笔远超预期的 ETH。
+   */
+  maxLaunchFee?: bigint
   onProgress?: (msg: string) => void
 }
 
@@ -74,6 +81,22 @@ export async function launch(args: {
   if (!account) throw new Error('walletClient has no account — pass one when you create it')
   const creator = getAddress(account.address)
 
+  // 0) 入口校验：版本、费用上限的类型、两个客户端都在 Robinhood Chain 上 —— 全在挖盐和签名之前。
+  //    地址推导（TOKEN_IMPL_V1）和下面的检查都只对 version 1 成立。
+  if (params.version !== 1) {
+    throw new Error(`params.version must be 1, got ${params.version} — this SDK only builds version-1 launches`)
+  }
+  if (o.maxLaunchFee !== undefined && (typeof o.maxLaunchFee !== 'bigint' || o.maxLaunchFee < 0n)) {
+    throw new Error('maxLaunchFee must be a non-negative bigint in wei (e.g. parseEther("0.01"))')
+  }
+  const [publicChainId, walletChainId] = await Promise.all([publicClient.getChainId(), walletClient.getChainId()])
+  if (publicChainId !== CHAIN_ID || walletChainId !== CHAIN_ID) {
+    throw new Error(
+      `wrong chain: publicClient is on ${publicChainId}, walletClient on ${walletChainId} — ` +
+        `dontblink launches only on Robinhood Chain (${CHAIN_ID})`,
+    )
+  }
+
   // 1) 盐
   let salt = o.salt
   let vanity = false
@@ -107,6 +130,12 @@ export async function launch(args: {
     functionName: 'fees',
   })) as readonly [bigint, number, number, number]
   const value = fees[0]
+  if (o.maxLaunchFee !== undefined && value > o.maxLaunchFee) {
+    throw new Error(
+      `launch fee ${value} wei exceeds maxLaunchFee ${o.maxLaunchFee} wei — refusing to sign. ` +
+        `The fee is read live from the Portal (an upgradeable proxy); check it before raising the cap.`,
+    )
+  }
 
   // 4) 先模拟。参数错了要在这里炸，而不是花完 gas 才发现。
   say('Simulating')
@@ -119,12 +148,23 @@ export async function launch(args: {
     value,
   })
   const [token, pool] = result as unknown as [Address, Address]
+  // 模拟出来的币必须就是上面推导（并在链上核过）的地址 —— 对不上就不签。
+  if (getAddress(token) !== getAddress(predicted)) {
+    throw new Error(`simulation returned token ${token}, expected ${predicted} — refusing to sign`)
+  }
 
   // 5) 签名 + 广播 —— 用**你的**钱包
   say('Signing')
   const txHash = await walletClient.writeContract({ ...request, account })
   say('Waiting for confirmation')
-  await publicClient.waitForTransactionReceipt({ hash: txHash })
+  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash })
+  // 被打包 ≠ 成功。revert 的交易也有回执，不检查就会把一枚不存在的币当结果返回。
+  if (receipt.status !== 'success') {
+    throw new Error(
+      `launch transaction ${txHash} was mined but reverted (status: ${receipt.status}) — no token was launched. ` +
+        `A reverted transaction transfers no ETH; only the gas was spent.`,
+    )
+  }
 
   return { token: getAddress(token), pool: getAddress(pool), txHash, salt, vanity }
 }
