@@ -8,6 +8,8 @@ import {
   XLAYER_CHAIN_ID,
   XLAYER_CANONICAL_ADDRESSES_196,
   XLAYER_MAINNET196_V1_DEPLOYMENTS,
+  XLAYER_MAINNET196_V2_DEPLOYMENTS,
+  XLAYER_TOKEN_ASSETS,
   XLAYER_ML_DSA_65_PRECOMPILE,
   XLAYER_ML_DSA_65_PUBKEY_BYTES,
   XLAYER_ML_DSA_65_SIG_BYTES,
@@ -17,13 +19,17 @@ import {
   computeXLayerRotateBeneficiaryDigest,
   encodeMlDsa65PrecompileCalldata,
   predictXLayerModeBTokenAddress,
+  predictXLayerModeBV2TokenAddress,
   mineXLayerVanitySalt,
   validateQuantumBirthCertificateV1,
+  buildXLayerErc7572MetadataJson,
   buildXLayerAtomicGenesisLaunchTx,
   buildXLayerQuantumGenesisLaunchTx,
+  buildXLayerSingleSidedQuantumCurveTx,
   buildXLayerExecuteFlywheelTx,
   buildXLayerRotateBeneficiaryWithPqTx,
   xlayerGenesisBundleRouterV1Abi,
+  xlayerGenesisBundleRouterV2Abi,
   xlayerQuantumLpVaultV1Abi,
 } from '../dist/index.js'
 
@@ -182,4 +188,98 @@ test('Quantum launch, Flywheel, and PQ beneficiary rotation builders enforce non
     officialGreenBadge: true,
   })
   assert.equal(cert.valid, true)
+})
+
+test('X Layer V2 0-OKB Single-Sided 3-Tranche Curve, Hybrid Seeded LP, and Avatar/ERC-7572 Metadata builders', () => {
+  assert.equal(XLAYER_MAINNET196_V2_DEPLOYMENTS.CleanTokenFactoryV2, '0xf51b06330aab7B847Db8AB66d950a9C619C7DE0B')
+  assert.equal(XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2, '0xABb36c1BC1b7Ddac439E68D5FB68538A037671B7')
+
+  // 1. 0-OKB principal 300-OKB-FDV ML-DSA-65 quantum curve launch with avatar & ERC-7572 metadata
+  const zeroOkbTx = buildXLayerSingleSidedQuantumCurveTx({
+    name: 'Quantum Fox',
+    symbol: 'QFOX',
+    salt: SALT_1,
+    imageUrl: XLAYER_TOKEN_ASSETS.qv2.imageUrl,
+    contractUri: XLAYER_TOKEN_ASSETS.qv2.contractURI,
+    description: 'Quantum Fox 0-OKB 3-tranche curve',
+    deadline: 1_893_456_000n,
+    pqPubKey: PK_1952,
+    pqSignature: SIG_3309,
+  })
+  assert.equal(zeroOkbTx.chainId, 196)
+  assert.equal(zeroOkbTx.to, XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2)
+  assert.equal(zeroOkbTx.value, 0n)
+  const decZero = decodeFunctionData({ abi: xlayerGenesisBundleRouterV2Abi, data: zeroOkbTx.data })
+  assert.equal(decZero.functionName, 'launchSingleSidedQuantumCurve')
+  assert.equal(decZero.args[0].initialFdvQuoteWei, 300n * E18)
+  assert.equal(decZero.args[0].lpQuoteAmount, 0n)
+  assert.equal(decZero.args[0].meta.imageUrl, XLAYER_TOKEN_ASSETS.qv2.imageUrl)
+  assert.equal(decZero.args[0].meta.contractURI, XLAYER_TOKEN_ASSETS.qv2.contractURI)
+
+  // 2. Mason Hybrid 72 OKB bid cushion + 24% LP + timelocked treasury (whitelabel requireOfficialGreenBadge=false, QSHD default avatar)
+  const hybridTx = buildXLayerSingleSidedQuantumCurveTx({
+    name: 'Quantum Shield',
+    symbol: 'QSHD',
+    salt: SALT_1,
+    lpQuoteAmount: 72n * E18,
+    curveSupplyWei: 240_000_000n * E18,
+    requireOfficialGreenBadge: false,
+    maxInsiderBps: 0,
+    deadline: 1_893_456_000n,
+    allocations: [
+      { recipient: ADDR_A, amount: 110_000_000n * E18, lockUntilUnix: 0n, role: 'mm_inventory' },
+      { recipient: ADDR_B, amount: 350_000_000n * E18, lockUntilUnix: 1_830_297_600n, role: 'treasury_reserve' },
+      { recipient: ADDR_C, amount: 300_000_000n * E18, lockUntilUnix: 0n, role: 'ecosystem_vault' },
+    ],
+    pqPubKey: PK_1952,
+    pqSignature: SIG_3309,
+  })
+  assert.equal(hybridTx.value, 72n * E18)
+  const decHybrid = decodeFunctionData({ abi: xlayerGenesisBundleRouterV2Abi, data: hybridTx.data })
+  assert.equal(decHybrid.args[0].meta.imageUrl, XLAYER_TOKEN_ASSETS.qshd.imageUrl)
+
+  // 3. Rejects zero-slippage initial buy and missing PQ signature when allowClassicalUnsealed is false
+  assert.throws(() =>
+    buildXLayerSingleSidedQuantumCurveTx({
+      name: 'ZeroBuySlip',
+      symbol: 'ZBS',
+      salt: SALT_1,
+      initialBuyQuoteAmount: 1n * E18,
+      minInitialBuyTokensOut: 0n,
+      deadline: 1_893_456_000n,
+      pqPubKey: PK_1952,
+      pqSignature: SIG_3309,
+    }),
+  )
+  assert.throws(() =>
+    buildXLayerSingleSidedQuantumCurveTx({
+      name: 'MissingPQ',
+      symbol: 'MPQ',
+      salt: SALT_1,
+      deadline: 1_893_456_000n,
+    }),
+  )
+
+  // 4. V2 address predictor & ERC-7572 metadata JSON helper
+  const v2Pred = predictXLayerModeBV2TokenAddress({
+    caller: CALLER,
+    name: 'Quantum Fox',
+    symbol: 'QFOX',
+    meta: { imageUrl: XLAYER_TOKEN_ASSETS.qv2.imageUrl, contractURI: XLAYER_TOKEN_ASSETS.qv2.contractURI, description: 'test' },
+    userSalt: SALT_1,
+    tokenInitCodeHash: keccak256(stringToHex('clean-token-v2-init')),
+  })
+  assert.match(v2Pred.predictedTokenAddress, /^0x[0-9a-fA-F]{40}$/)
+
+  const metaJson = buildXLayerErc7572MetadataJson({
+    name: 'Quantum Shield',
+    symbol: 'QSHD',
+    description: 'Quantum Shield on X Layer',
+    imageUrl: XLAYER_TOKEN_ASSETS.qshd.imageUrl,
+    website: 'https://dontblink.fun',
+    twitter: 'https://x.com/dontblink_fun',
+  })
+  assert.equal(metaJson.image, XLAYER_TOKEN_ASSETS.qshd.imageUrl)
+  assert.equal(metaJson.external_link, 'https://dontblink.fun')
+  assert.equal(metaJson.x, 'https://x.com/dontblink_fun')
 })

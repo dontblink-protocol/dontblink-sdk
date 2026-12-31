@@ -68,7 +68,7 @@ export const XLAYER_CANONICAL_ADDRESSES_196 = Object.freeze({
   slhDsaSha2128sPrecompile: XLAYER_SLH_DSA_128S_PRECOMPILE,
 })
 
-/** Live deployed deterministic CREATE2 addresses on X Layer Mainnet (Chain ID 196). */
+/** Live deployed deterministic CREATE2 addresses on X Layer Mainnet (Chain ID 196) — V1 Core. */
 export const XLAYER_MAINNET196_V1_DEPLOYMENTS = Object.freeze({
   chainId: XLAYER_CHAIN_ID,
   create2Deployer: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as Address,
@@ -81,6 +81,40 @@ export const XLAYER_MAINNET196_V1_DEPLOYMENTS = Object.freeze({
   PoolLauncher: '0xd5db22ad96dEeE6E23817f29D5aE7d0761a7845a' as Address,
   GenesisBundleRouter: '0x8015F4DbDF7a104D1425D89AD1663D61Ec98b37d' as Address,
 })
+
+/** Live deployed V2 Single-Sided 3-Tranche Curve + On-Chain Avatar/ERC-7572 Metadata deployments on X Layer Mainnet (Chain ID 196). */
+export const XLAYER_MAINNET196_V2_DEPLOYMENTS = Object.freeze({
+  chainId: XLAYER_CHAIN_ID,
+  create2Deployer: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as Address,
+  CleanTokenFactoryV2: '0xf51b06330aab7B847Db8AB66d950a9C619C7DE0B' as Address,
+  GenesisBundleRouterV2: '0xABb36c1BC1b7Ddac439E68D5FB68538A037671B7' as Address,
+  // Reused live Chain 196 core contracts
+  CleanTokenFactoryV1: XLAYER_MAINNET196_V1_DEPLOYMENTS.CleanTokenFactory,
+  QuantumVerifier: XLAYER_MAINNET196_V1_DEPLOYMENTS.QuantumVerifier,
+  QuantumLpVault: XLAYER_MAINNET196_V1_DEPLOYMENTS.QuantumLpVault,
+  TokenTimelock: XLAYER_MAINNET196_V1_DEPLOYMENTS.TokenTimelock,
+  GenesisBundleRouterV1: XLAYER_MAINNET196_V1_DEPLOYMENTS.GenesisBundleRouter,
+  liveV2ProofTokenQfox: '0x402B10D1d513DcB893Df3aCb1d9B5473c02AF204' as Address,
+  liveV2ProofPoolQfox: '0x48421fa9D218b518c22166424E71b8A383dcc122' as Address,
+})
+
+/** Default public HTTPS avatar PNG & ERC-7572 metadata JSON URLs for X Layer V2 launches. */
+export const XLAYER_TOKEN_ASSETS = Object.freeze({
+  qv2: Object.freeze({
+    imageUrl:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qv2-avatar.png',
+    contractURI:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qv2-metadata.json',
+  }),
+  qshd: Object.freeze({
+    imageUrl:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qshd-avatar.png',
+    contractURI:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qshd-metadata.json',
+  }),
+})
+
+export const XLAYER_V2_DEFAULT_INITIAL_FDV_WOKB = 300n * 10n ** 18n
 
 export const QUANTUM_CHARTER_TYPEHASH = keccak256(
   stringToHex(
@@ -100,6 +134,24 @@ export const xlayerGenesisBundleRouterV1Abi = parseAbi([
   'function predictBundleCandidateToken(address caller,string name,string symbol,bytes32 userSalt,uint256 attempt) view returns (address)',
   'function launchWithAtomicGenesisBundle((string name,string symbol,bytes32 salt,address inputQuoteToken,uint24 feeTier,uint160 initialSqrtPriceX96,int24 tickLower,int24 tickUpper,uint256 lpQuoteAmount,uint256 lpTokenAmount,uint256 amount0Min,uint256 amount1Min,uint256 genesisBuyQuoteAmount,uint256 minGenesisBuyTokensOut,uint256 maxPriceRecoveryQuoteSpend,uint16 maxInsiderBps,bool requireOfficialGreenBadge,bool singleTierOnly,bytes32 subLaunchpadId,address refHead,uint256 deadline) p,(address recipient,uint256 weight)[] recipients,(address recipient,uint256 amount,uint64 lockUntilUnix,uint8 role)[] allocations) payable returns ((address token,bytes32 tokenBytecodeHash,address pool,address lpVault,uint256 lpTokenId,uint24 launchedFeeTier,address quoteToken,uint256 totalRecipientTokens,uint256 totalAllocatedTokens,uint256 totalLockedAllocationTokens,uint256 finalCirculatingSupply,uint16 insiderBps,bool officialGreenBadge,bytes32 pqPubKeyHash,bytes32 charterDigest))',
   'function launchWithQuantumGenesisBundle((string name,string symbol,bytes32 salt,address inputQuoteToken,uint24 feeTier,uint160 initialSqrtPriceX96,int24 tickLower,int24 tickUpper,uint256 lpQuoteAmount,uint256 lpTokenAmount,uint256 amount0Min,uint256 amount1Min,uint256 genesisBuyQuoteAmount,uint256 minGenesisBuyTokensOut,uint256 maxPriceRecoveryQuoteSpend,uint16 maxInsiderBps,bool requireOfficialGreenBadge,bool singleTierOnly,bytes32 subLaunchpadId,address refHead,uint256 deadline) p,(address recipient,uint256 weight)[] recipients,(address recipient,uint256 amount,uint64 lockUntilUnix,uint8 role)[] allocations,bytes pqPubKey,bytes pqSignature) payable returns ((address token,bytes32 tokenBytecodeHash,address pool,address lpVault,uint256 lpTokenId,uint24 launchedFeeTier,address quoteToken,uint256 totalRecipientTokens,uint256 totalAllocatedTokens,uint256 totalLockedAllocationTokens,uint256 finalCirculatingSupply,uint16 insiderBps,bool officialGreenBadge,bytes32 pqPubKeyHash,bytes32 charterDigest))',
+])
+
+export const xlayerCleanTokenV2Abi = parseAbi([
+  'function name() view returns (string)',
+  'function symbol() view returns (string)',
+  'function decimals() view returns (uint8)',
+  'function totalSupply() view returns (uint256)',
+  'function imageUrl() view returns (string)',
+  'function image() view returns (string)',
+  'function contractURI() view returns (string)',
+  'function tokenURI() view returns (string)',
+  'function description() view returns (string)',
+  'function metadata() view returns (string)',
+])
+
+export const xlayerGenesisBundleRouterV2Abi = parseAbi([
+  'function predictBundleCandidateToken(address caller,string name,string symbol,(string imageUrl,string contractURI,string description) meta,bytes32 userSalt,uint256 attempt) view returns (address)',
+  'function launchSingleSidedQuantumCurve((string name,string symbol,bytes32 salt,(string imageUrl,string contractURI,string description) meta,address inputQuoteToken,uint24 feeTier,uint256 initialFdvQuoteWei,uint160 customInitialSqrtPriceX96,uint256 curveSupplyWei,uint256 lpQuoteAmount,int24 customBidTickLower,int24 customBidTickUpper,uint256 initialBuyQuoteAmount,uint256 minInitialBuyTokensOut,address initialBuyRecipient,uint16 maxInsiderBps,bool requireOfficialGreenBadge,bool allowClassicalUnsealed,bytes32 subLaunchpadId,address refHead,uint256 deadline) p,(address recipient,uint256 amount,uint64 lockUntilUnix,uint8 role)[] allocations,bytes pqPubKey,bytes pqSignature) payable returns ((address token,address pool,address[3] lpVaults,uint256[3] lpTokenIds,address quoteLpVault,uint256 quoteLpTokenId,uint256 quoteLpUsedWei,int24 tickStart,uint256 initialBuyTokensOut,uint256 timelockExemptTokens,uint16 unlockedInsiderBps,uint16 totalOutsidePoolBps,bool officialGreenBadge,bytes32 pqPubKeyHash))',
 ])
 
 export const xlayerIdoHubV1Abi = parseAbi([
@@ -697,5 +749,263 @@ export function buildXLayerRotateBeneficiaryWithPqTx(input: {
     value: 0n,
     functionName: 'rotateCreatorBeneficiaryWithPQ',
     summary: `XLayer QuantumLpVault.rotateCreatorBeneficiaryWithPQ(${input.newCreatorRecipient})`,
+  })
+}
+
+// ---------------------------------------------------------------- V2 Single-Sided Curve & Avatar/ERC-7572 Metadata Builders
+
+export type XLayerTokenMetadataInput = {
+  readonly imageUrl: string
+  readonly contractURI: string
+  readonly description: string
+}
+
+export type XLayerErc7572MetadataJsonInput = {
+  readonly name: string
+  readonly symbol: string
+  readonly description: string
+  readonly imageUrl: string
+  readonly website?: string
+  readonly externalUrl?: string
+  readonly twitter?: string
+  readonly telegram?: string
+}
+
+/** Builds an ERC-7572 / Metaplex / X Layer ($XENO & $FADE compatible) metadata JSON object for public HTTPS hosting. */
+export function buildXLayerErc7572MetadataJson(input: XLayerErc7572MetadataJsonInput) {
+  const ext = input.externalUrl ?? input.website ?? 'https://dontblink.fun'
+  const links: Record<string, string> = {}
+  if (input.website ?? ext) links.website = input.website ?? ext
+  if (input.twitter) links.twitter = input.twitter
+  if (input.telegram) links.telegram = input.telegram
+  return Object.freeze({
+    name: input.name,
+    symbol: input.symbol,
+    description: input.description,
+    image: input.imageUrl,
+    external_url: ext,
+    external_link: ext,
+    website: input.website ?? ext,
+    ...(input.twitter ? { twitter: input.twitter, x: input.twitter } : {}),
+    ...(input.telegram ? { telegram: input.telegram } : {}),
+    links: Object.freeze(links),
+    launchpad: 'dontblink',
+    launchpadUrl: 'https://dontblink.fun',
+  })
+}
+
+export function predictXLayerModeBV2TokenAddress(input: {
+  caller: Address
+  name: string
+  symbol: string
+  meta: XLayerTokenMetadataInput
+  userSalt: Hash
+  cleanTokenFactoryV2?: Address
+  genesisBundleRouterV2?: Address
+  cleanTokenV2CreationCode?: Hex
+  tokenInitCodeHash?: Hash
+  totalSupplyWei?: bigint
+}) {
+  const caller = getAddress(input.caller)
+  const cleanTokenFactoryV2 = getAddress(
+    input.cleanTokenFactoryV2 ?? XLAYER_MAINNET196_V2_DEPLOYMENTS.CleanTokenFactoryV2,
+  )
+  const genesisBundleRouterV2 = getAddress(
+    input.genesisBundleRouterV2 ?? XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2,
+  )
+  if (!isBytes32Hex(input.userSalt)) throw new Error('userSalt must be 32-byte 0x hex')
+
+  let tokenInitCodeHash: Hash
+  if (input.tokenInitCodeHash) {
+    tokenInitCodeHash = input.tokenInitCodeHash
+  } else if (input.cleanTokenV2CreationCode) {
+    const ctor = encodeAbiParameters(
+      [
+        { type: 'string' },
+        { type: 'string' },
+        { type: 'uint256' },
+        { type: 'address' },
+        {
+          type: 'tuple',
+          components: [
+            { name: 'imageUrl', type: 'string' },
+            { name: 'contractURI', type: 'string' },
+            { name: 'description', type: 'string' },
+          ],
+        },
+      ],
+      [
+        input.name,
+        input.symbol,
+        input.totalSupplyWei ?? XLAYER_CLEAN_TOKEN_TOTAL_SUPPLY,
+        genesisBundleRouterV2,
+        input.meta,
+      ],
+    )
+    tokenInitCodeHash = keccak256(concatHex([input.cleanTokenV2CreationCode, ctor]))
+  } else {
+    throw new Error('Provide either cleanTokenV2CreationCode or tokenInitCodeHash')
+  }
+
+  const routerSalt0 = keccak256(
+    encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }, { type: 'uint256' }], [caller, input.userSalt, 0n]),
+  )
+  const factoryCreate2Salt0 = keccak256(
+    encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }], [genesisBundleRouterV2, routerSalt0]),
+  )
+  const raw = keccak256(concatHex(['0xff', cleanTokenFactoryV2, factoryCreate2Salt0, tokenInitCodeHash]))
+  return Object.freeze({
+    predictedTokenAddress: getAddress(`0x${raw.slice(26)}`),
+    routerSalt0,
+    factoryCreate2Salt0,
+    tokenInitCodeHash,
+  })
+}
+
+export type XLayerSingleSidedCurveLaunchInput = {
+  routerAddress?: Address
+  chainId?: 196 | 1952
+  name: string
+  symbol: string
+  salt: Hash
+  /** Immutable on-chain CleanTokenV2 avatar & ERC-7572 metadata. */
+  imageUrl?: string
+  contractUri?: string
+  description?: string
+  meta?: XLayerTokenMetadataInput
+  inputQuoteToken?: Address
+  payWithNativeOkb?: boolean
+  feeTier?: XLayerV3FeeTier
+  /** Opening FDV in quoteToken wei; defaults to 300 OKB (~$26.7k) when quoteToken is WOKB. */
+  initialFdvQuoteWei?: bigint
+  /** Optional exact custom opening sqrtPriceX96 (0n => compute from initialFdvQuoteWei). */
+  customInitialSqrtPriceX96?: bigint
+  /** Tokens placed into the 3-tranche single-sided curve (defaults to 1_000_000_000e18 when allocations empty). */
+  curveSupplyWei?: bigint
+  /** 0n for 0-OKB principal launch; >0n for hybrid/seeded concentrated bid-side quote cushion locked in 4th QuantumLpVault. */
+  lpQuoteAmount?: bigint
+  customBidTickLower?: number
+  customBidTickUpper?: number
+  /** Optional atomic creator market-price buy along the opening curve (requires minInitialBuyTokensOut > 0n). */
+  initialBuyQuoteAmount?: bigint
+  minInitialBuyTokensOut?: bigint
+  initialBuyRecipient?: Address
+  maxInsiderBps?: number
+  /** true => enforces unlockedInsiderBps <= 1500 (TokenTimelock >7d exempt); false => whitelabel splits allowed without reverting. */
+  requireOfficialGreenBadge?: boolean
+  allowClassicalUnsealed?: boolean
+  subLaunchpadId?: Hash
+  refHead?: Address
+  deadline: bigint
+  allocations?: readonly XLayerDirectAllocationInput[]
+  pqPubKey?: Hex
+  pqSignature?: Hex
+}
+
+/**
+ * Builds an unsigned X Layer V2 `GenesisBundleRouterV2.launchSingleSidedQuantumCurve` transaction supporting:
+ *   - 0-OKB principal 3-tranche single-sided concentrated V3 curve (default 300 OKB ~= $26.7k opening FDV)
+ *   - Optional hybrid/seeded bid-side quote cushion (lpQuoteAmount > 0n) locked permanently in a 4th QuantumLpVault
+ *   - Immutable CleanTokenV2 avatar & ERC-7572 metadata (`imageUrl`, `image`, `contractURI`, `tokenURI`, `description`, `metadata`)
+ *   - TokenTimelock (> 7 days) exemption & whitelabel splits (`requireOfficialGreenBadge: false`)
+ */
+export function buildXLayerSingleSidedQuantumCurveTx(input: XLayerSingleSidedCurveLaunchInput): XLayerUnsignedTx {
+  assertNoSecrets(input)
+  const feeTier: XLayerV3FeeTier = input.feeTier ?? 10_000
+  assertFeeTier(feeTier)
+  if (!isBytes32Hex(input.salt)) throw new Error('salt must be 32-byte 0x hex')
+
+  const quoteToken = getAddress(input.inputQuoteToken ?? XLAYER_CANONICAL_ADDRESSES_196.wokb)
+  const lpQuoteAmount = input.lpQuoteAmount ?? 0n
+  const buyQuote = input.initialBuyQuoteAmount ?? 0n
+  const minBuyOut = input.minInitialBuyTokensOut ?? 0n
+  if (buyQuote > 0n && minBuyOut <= 0n) {
+    throw new Error('Zero-slippage buy forbidden: minInitialBuyTokensOut must be strictly > 0n when initialBuyQuoteAmount > 0n')
+  }
+
+  const allocations = (input.allocations ?? []).map((a) => ({
+    recipient: getAddress(a.recipient),
+    amount: a.amount,
+    lockUntilUnix: a.lockUntilUnix,
+    role: resolveRoleCode(a.role),
+  }))
+  const allocSum = allocations.reduce((s, a) => s + a.amount, 0n)
+  const curveSupplyWei = input.curveSupplyWei ?? XLAYER_CLEAN_TOKEN_TOTAL_SUPPLY - allocSum
+  if (curveSupplyWei <= 0n || curveSupplyWei + allocSum !== XLAYER_CLEAN_TOKEN_TOTAL_SUPPLY) {
+    throw new Error('Supply conservation violated: curveSupplyWei + sum(allocations) !== 1_000_000_000e18')
+  }
+
+  const payNative = input.payWithNativeOkb !== false && quoteToken === getAddress(XLAYER_CANONICAL_ADDRESSES_196.wokb)
+  if (input.payWithNativeOkb === true && quoteToken !== getAddress(XLAYER_CANONICAL_ADDRESSES_196.wokb)) {
+    throw new Error('payWithNativeOkb=true requires canonical WOKB quoteToken')
+  }
+
+  const allowClassical = input.allowClassicalUnsealed === true
+  let pk: Hex = '0x'
+  let sig: Hex = '0x'
+  if (!allowClassical || input.pqPubKey || input.pqSignature) {
+    if (!input.pqPubKey || !input.pqSignature) {
+      throw new Error('ML-DSA-65 pqPubKey and pqSignature are required unless allowClassicalUnsealed=true')
+    }
+    pk = assertHexBytes(input.pqPubKey, XLAYER_ML_DSA_65_PUBKEY_BYTES, 'pqPubKey')
+    sig = assertHexBytes(input.pqSignature, XLAYER_ML_DSA_65_SIG_BYTES, 'pqSignature')
+  }
+
+  const meta: XLayerTokenMetadataInput = input.meta ?? {
+    imageUrl: input.imageUrl ?? XLAYER_TOKEN_ASSETS.qshd.imageUrl,
+    contractURI: input.contractUri ?? XLAYER_TOKEN_ASSETS.qshd.contractURI,
+    description: input.description ?? `${input.name} (${input.symbol}) on X Layer (Chain ID 196)`,
+  }
+
+  const chainId = input.chainId ?? XLAYER_CHAIN_ID
+  const router = getAddress(input.routerAddress ?? XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2)
+  const initialFdvQuoteWei =
+    input.customInitialSqrtPriceX96 && input.customInitialSqrtPriceX96 > 0n
+      ? (input.initialFdvQuoteWei ?? 0n)
+      : (input.initialFdvQuoteWei ?? XLAYER_V2_DEFAULT_INITIAL_FDV_WOKB)
+
+  const data = encodeFunctionData({
+    abi: xlayerGenesisBundleRouterV2Abi,
+    functionName: 'launchSingleSidedQuantumCurve',
+    args: [
+      {
+        name: input.name,
+        symbol: input.symbol,
+        salt: input.salt,
+        meta,
+        inputQuoteToken: quoteToken,
+        feeTier,
+        initialFdvQuoteWei,
+        customInitialSqrtPriceX96: input.customInitialSqrtPriceX96 ?? 0n,
+        curveSupplyWei,
+        lpQuoteAmount,
+        customBidTickLower: input.customBidTickLower ?? 0,
+        customBidTickUpper: input.customBidTickUpper ?? 0,
+        initialBuyQuoteAmount: buyQuote,
+        minInitialBuyTokensOut: minBuyOut,
+        initialBuyRecipient: input.initialBuyRecipient ? getAddress(input.initialBuyRecipient) : ZERO,
+        maxInsiderBps: input.maxInsiderBps ?? 1500,
+        requireOfficialGreenBadge: input.requireOfficialGreenBadge ?? true,
+        allowClassicalUnsealed: allowClassical,
+        subLaunchpadId: input.subLaunchpadId ?? XLAYER_ZERO_BYTES32,
+        refHead: input.refHead ? getAddress(input.refHead) : ZERO,
+        deadline: input.deadline,
+      },
+      allocations,
+      pk,
+      sig,
+    ],
+  })
+
+  return Object.freeze({
+    kind: 'evm-unsigned-tx' as const,
+    unsignedOnly: true as const,
+    chain: `eip155:${chainId}`,
+    chainId,
+    to: router,
+    data,
+    value: payNative ? lpQuoteAmount + buyQuote : 0n,
+    functionName: 'launchSingleSidedQuantumCurve',
+    summary: `XLayer GenesisBundleRouterV2.launchSingleSidedQuantumCurve(${input.symbol}, lpQuote=${lpQuoteAmount}, fdv=${initialFdvQuoteWei})`,
   })
 }
