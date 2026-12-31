@@ -1,0 +1,18 @@
+{
+  "name": "Quantum Ignition",
+  "symbol": "Q60",
+  "description": "Quantum Ignition (Q60) on X Layer (Chain ID 196) — 0-OKB upfront 60-OKB Quantum Bonding Curve token sealed with NIST FIPS-204 ML-DSA-65, 18.75 -> 300 OKB FDV inner curve (1% fee = 0.5% creator + 0.5% protocol), 0% graduation rake, and atomic 60 WOKB + 200M token permanent Uniswap V3 QuantumLpVault lock with 0.50% auto buyback-and-burn flywheel.",
+  "image": "https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qcurve60-avatar.png",
+  "external_url": "https://dontblink.community",
+  "external_link": "https://dontblink.community",
+  "website": "https://dontblink.community",
+  "twitter": "https://x.com/dontblink_cto?s=11",
+  "x": "https://x.com/dontblink_cto?s=11",
+  "links": {
+    "website": "https://dontblink.community",
+    "twitter": "https://x.com/dontblink_cto?s=11",
+    "x": "https://x.com/dontblink_cto?s=11"
+  },
+  "launchpad": "dontblink",
+  "launchpadUrl": "https://dontblink.community"
+}
