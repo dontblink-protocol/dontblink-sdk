@@ -10,6 +10,9 @@ import {
   XLAYER_MAINNET196_V1_DEPLOYMENTS,
   XLAYER_MAINNET196_V2_DEPLOYMENTS,
   XLAYER_TOKEN_ASSETS,
+  XLAYER_OKLINK_VERIFY_API_URL,
+  XLAYER_SOURCIFY_V2_VERIFY_BASE_URL,
+  XLAYER_CLEAN_TOKEN_V2_COMPILER_VERSION,
   XLAYER_ML_DSA_65_PRECOMPILE,
   XLAYER_ML_DSA_65_PUBKEY_BYTES,
   XLAYER_ML_DSA_65_SIG_BYTES,
@@ -18,6 +21,10 @@ import {
   computeXLayerQuantumCharterDigest,
   computeXLayerRotateBeneficiaryDigest,
   encodeMlDsa65PrecompileCalldata,
+  encodeCleanTokenV2ConstructorArgs,
+  sanitizeStandardJsonForOklink,
+  verifyXLayerContractOnOklink,
+  verifyXLayerContractOnSourcify,
   predictXLayerModeBTokenAddress,
   predictXLayerModeBV2TokenAddress,
   mineXLayerVanitySalt,
@@ -285,4 +292,99 @@ test('X Layer V2 0-OKB Single-Sided 3-Tranche Curve, Hybrid Seeded LP, and Avata
   assert.equal(metaJson.twitter, 'https://x.com/dontblink_cto?s=11')
   assert.equal(metaJson.x, 'https://x.com/dontblink_cto?s=11')
   assert.equal(metaJson.links.twitter, 'https://x.com/dontblink_cto?s=11')
+})
+
+test('X Layer OKLink + Sourcify verification helpers encode CleanTokenV2 args, sanitize WAF files, and poll via POST', async () => {
+  assert.equal(
+    XLAYER_OKLINK_VERIFY_API_URL,
+    'https://www.oklink.com/api/v5/explorer/contract/verify-source-code-plugin/XLAYER',
+  )
+  assert.equal(XLAYER_SOURCIFY_V2_VERIFY_BASE_URL, 'https://sourcify.dev/server/v2/verify/196')
+  assert.equal(XLAYER_CLEAN_TOKEN_V2_COMPILER_VERSION, 'v0.8.26+commit.8a97fa7a')
+
+  const encoded = encodeCleanTokenV2ConstructorArgs({
+    name: 'Quantum Fox',
+    symbol: 'QFOX',
+    imageUrl: XLAYER_TOKEN_ASSETS.qv2.imageUrl,
+    contractURI: XLAYER_TOKEN_ASSETS.qv2.contractURI,
+    description: 'Quantum Fox on X Layer',
+  })
+  assert.match(encoded.hex, /^0x[0-9a-f]+$/)
+  assert.equal(encoded.hexNoPrefix, encoded.hex.slice(2))
+  assert.ok(encoded.hexNoPrefix.includes(XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2.slice(2).toLowerCase()))
+
+  const sanitized = sanitizeStandardJsonForOklink({
+    language: 'Solidity',
+    sources: {
+      'src/CleanTokenFactoryV2.sol': { content: 'contract CleanTokenV2 {}' },
+      '@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol': { content: 'import "../Strings.sol";' },
+      '@openzeppelin/contracts/utils/Strings.sol': { content: 'library Strings {}' },
+      '@openzeppelin/contracts/utils/Bytes.sol': { content: 'library Bytes {}' },
+      '@openzeppelin/contracts/utils/math/SignedMath.sol': { content: 'library SignedMath {}' },
+    },
+    settings: { evmVersion: 'cancun', optimizer: { enabled: true, runs: 20 }, viaIR: true },
+  })
+  assert.equal('@openzeppelin/contracts/utils/Strings.sol' in sanitized.sources, false)
+  assert.equal('@openzeppelin/contracts/utils/Bytes.sol' in sanitized.sources, false)
+  assert.equal('@openzeppelin/contracts/utils/math/SignedMath.sol' in sanitized.sources, false)
+  assert.ok(
+    sanitized.sources['@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol'].content.includes(
+      'toTypedDataHash',
+    ),
+  )
+
+  // Mock OKLink submit + POST checkverifystatus polling
+  const calls = []
+  const mockOklinkFetch = async (url, init) => {
+    calls.push({ url, method: init.method, body: String(init.body) })
+    if (String(init.body).includes('action=verifysourcecode')) {
+      return {
+        status: 200,
+        text: async () => JSON.stringify({ status: '1', message: 'ok', result: XLAYER_MAINNET196_V2_DEPLOYMENTS.liveV2ProofTokenQfox.toLowerCase() }),
+      }
+    }
+    return {
+      status: 200,
+      json: async () => ({ status: '1', message: 'OK', result: 'Pass - Verified' }),
+    }
+  }
+  const okRes = await verifyXLayerContractOnOklink({
+    contractAddress: XLAYER_MAINNET196_V2_DEPLOYMENTS.liveV2ProofTokenQfox,
+    contractName: 'src/CleanTokenFactoryV2.sol:CleanTokenV2',
+    sourceCode: sanitized,
+    constructorArgsHex: encoded.hex,
+    pollIntervalMs: 0,
+    fetchImpl: mockOklinkFetch,
+  })
+  assert.equal(okRes.verified, true)
+  assert.equal(okRes.status, 'Pass - Verified')
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[1].method, 'POST')
+  assert.ok(calls[0].body.includes('constructorArguements=' + encoded.hexNoPrefix))
+  assert.ok(calls[1].body.includes('action=checkverifystatus'))
+
+  // Mock Sourcify v2 verify + poll -> exact_match
+  let sCount = 0
+  const mockSourcifyFetch = async () => {
+    sCount += 1
+    if (sCount === 1) {
+      return { ok: true, status: 202, json: async () => ({ verificationId: 'vid-123' }) }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ isJobCompleted: true, contract: { match: 'exact_match', matchId: '64507354' } }),
+    }
+  }
+  const sRes = await verifyXLayerContractOnSourcify({
+    contractAddress: XLAYER_MAINNET196_V2_DEPLOYMENTS.liveV2ProofTokenQfox,
+    contractIdentifier: 'src/CleanTokenFactoryV2.sol:CleanTokenV2',
+    stdJsonInput: sanitized,
+    pollIntervalMs: 0,
+    fetchImpl: mockSourcifyFetch,
+  })
+  assert.equal(sRes.verified, true)
+  assert.equal(sRes.match, 'exact_match')
+  assert.equal(sRes.matchId, '64507354')
 })

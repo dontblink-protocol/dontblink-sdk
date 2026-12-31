@@ -117,6 +117,13 @@ export const XLAYER_TOKEN_ASSETS = Object.freeze({
 export const XLAYER_OFFICIAL_WEBSITE = 'https://dontblink.community' as const
 export const XLAYER_OFFICIAL_X = 'https://x.com/dontblink_cto?s=11' as const
 
+/** Official keyless OKLink Etherscan-compatible X Layer Mainnet (Chain ID 196) contract verification plugin endpoint. */
+export const XLAYER_OKLINK_VERIFY_API_URL =
+  'https://www.oklink.com/api/v5/explorer/contract/verify-source-code-plugin/XLAYER' as const
+/** Official keyless Sourcify v2 verification base URL for X Layer Mainnet (Chain ID 196). */
+export const XLAYER_SOURCIFY_V2_VERIFY_BASE_URL = 'https://sourcify.dev/server/v2/verify/196' as const
+export const XLAYER_CLEAN_TOKEN_V2_COMPILER_VERSION = 'v0.8.26+commit.8a97fa7a' as const
+
 export const XLAYER_V2_DEFAULT_INITIAL_FDV_WOKB = 300n * 10n ** 18n
 
 export const QUANTUM_CHARTER_TYPEHASH = keccak256(
@@ -1014,5 +1021,401 @@ export function buildXLayerSingleSidedQuantumCurveTx(input: XLayerSingleSidedCur
     value: payNative ? lpQuoteAmount + buyQuote : 0n,
     functionName: 'launchSingleSidedQuantumCurve',
     summary: `XLayer GenesisBundleRouterV2.launchSingleSidedQuantumCurve(${input.symbol}, lpQuote=${lpQuoteAmount}, fdv=${initialFdvQuoteWei})`,
+  })
+}
+
+// ---------------------------------------------------------------- OKLink & Sourcify Automatic Source Verification
+
+const OKLINK_MINIMAL_MESSAGE_HASH_UTILS_SOL = `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+library MessageHashUtils {
+    function toTypedDataHash(bytes32 domainSeparator, bytes32 structHash) internal pure returns (bytes32 digest) {
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, hex"19_01")
+            mstore(add(ptr, 0x02), domainSeparator)
+            mstore(add(ptr, 0x22), structHash)
+            digest := keccak256(ptr, 0x42)
+        }
+    }
+}
+`
+
+export type EncodeCleanTokenV2ConstructorArgsInput = {
+  readonly name: string
+  readonly symbol: string
+  readonly totalSupplyWei?: bigint
+  readonly initialHolder?: Address
+  readonly imageUrl?: string
+  readonly contractURI?: string
+  readonly description?: string
+  readonly meta?: XLayerTokenMetadataInput
+}
+
+/**
+ * ABI-encodes exact `CleanTokenV2` constructor arguments for OKLink / Sourcify verification:
+ * `(string name_, string symbol_, uint256 totalSupply_, address initialHolder_, TokenMetadata meta_)`.
+ */
+export function encodeCleanTokenV2ConstructorArgs(input: EncodeCleanTokenV2ConstructorArgsInput): Readonly<{
+  hex: Hex
+  hexNoPrefix: string
+}> {
+  const meta: XLayerTokenMetadataInput = input.meta ?? {
+    imageUrl: input.imageUrl ?? '',
+    contractURI: input.contractURI ?? '',
+    description: input.description ?? '',
+  }
+  const initialHolder = getAddress(input.initialHolder ?? XLAYER_MAINNET196_V2_DEPLOYMENTS.GenesisBundleRouterV2)
+  const hex = encodeAbiParameters(
+    [
+      { type: 'string' },
+      { type: 'string' },
+      { type: 'uint256' },
+      { type: 'address' },
+      {
+        type: 'tuple',
+        components: [
+          { name: 'imageUrl', type: 'string' },
+          { name: 'contractURI', type: 'string' },
+          { name: 'description', type: 'string' },
+        ],
+      },
+    ],
+    [input.name, input.symbol, input.totalSupplyWei ?? XLAYER_CLEAN_TOKEN_TOTAL_SUPPLY, initialHolder, meta],
+  )
+  return Object.freeze({
+    hex,
+    hexNoPrefix: hex.slice(2),
+  })
+}
+
+export type SolcStandardJsonInput = {
+  readonly language: string
+  readonly sources: Readonly<Record<string, { readonly content: string }>>
+  readonly settings?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Removes unused OpenZeppelin `Strings.sol` / `Bytes.sol` / `SignedMath.sol` files (replacing
+ * `MessageHashUtils.sol` with bytecode-identical `toTypedDataHash`) when `Strings` is not directly
+ * imported by project contracts, preventing Cloudflare 403 rejections on OKLink's form-urlencoded plugin API.
+ */
+export function sanitizeStandardJsonForOklink(stdJsonInput: SolcStandardJsonInput): SolcStandardJsonInput {
+  const sources: Record<string, { content: string }> = {}
+  for (const [k, v] of Object.entries(stdJsonInput.sources)) {
+    sources[k] = { content: v.content }
+  }
+  const projectUsesStrings = Object.entries(sources).some(
+    ([k, v]) => !k.startsWith('@openzeppelin/') && /\bStrings\b/.test(v.content),
+  )
+  if (!projectUsesStrings && sources['@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol']) {
+    sources['@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol'] = {
+      content: OKLINK_MINIMAL_MESSAGE_HASH_UTILS_SOL,
+    }
+    delete sources['@openzeppelin/contracts/utils/Strings.sol']
+    delete sources['@openzeppelin/contracts/utils/Bytes.sol']
+    delete sources['@openzeppelin/contracts/utils/math/SignedMath.sol']
+  }
+  return {
+    language: stdJsonInput.language,
+    sources,
+    ...(stdJsonInput.settings ? { settings: stdJsonInput.settings } : {}),
+  }
+}
+
+export type VerifyXLayerContractOnOklinkInput = {
+  readonly contractAddress: Address
+  /** Fully qualified name e.g. `src/CleanTokenFactoryV2.sol:CleanTokenV2` or flattened `CleanTokenV2.sol:CleanTokenV2`. */
+  readonly contractName: string
+  /** Solidity standard JSON input object or JSON string (or single-file source when `codeFormat` is `solidity-single-file`). */
+  readonly sourceCode: SolcStandardJsonInput | string
+  readonly codeFormat?: 'solidity-standard-json-input' | 'solidity-single-file'
+  readonly compilerVersion?: string
+  /** ABI-encoded constructor arguments (with or without `0x` prefix). */
+  readonly constructorArgsHex?: string
+  readonly licenseType?: string
+  readonly apiKey?: string
+  readonly oklinkApiUrl?: string
+  readonly pollIntervalMs?: number
+  readonly maxPolls?: number
+  readonly sanitizeForOklinkWaf?: boolean
+  readonly fetchImpl?: typeof fetch
+}
+
+export type VerifyXLayerContractOnOklinkResult = Readonly<{
+  verified: boolean
+  alreadyVerified: boolean
+  status: string
+  guid: string | null
+  explorerUrl: string
+  raw: unknown
+}>
+
+/**
+ * Verifies a deployed X Layer Mainnet (Chain ID 196) contract via OKLink's official keyless
+ * Etherscan-compatible plugin API (`POST` submit + `POST` `checkverifystatus` polling).
+ */
+export async function verifyXLayerContractOnOklink(
+  input: VerifyXLayerContractOnOklinkInput,
+): Promise<VerifyXLayerContractOnOklinkResult> {
+  const fetchFn = input.fetchImpl ?? globalThis.fetch
+  if (typeof fetchFn !== 'function') {
+    throw new Error('fetch is unavailable; provide fetchImpl')
+  }
+  const address = getAddress(input.contractAddress)
+  const explorerUrl = `https://www.oklink.com/x-layer/address/${address}`
+  const endpoint = input.oklinkApiUrl ?? XLAYER_OKLINK_VERIFY_API_URL
+  const codeFormat = input.codeFormat ?? 'solidity-standard-json-input'
+  const compilerVersion = input.compilerVersion ?? XLAYER_CLEAN_TOKEN_V2_COMPILER_VERSION
+  const ctorNoPrefix = (input.constructorArgsHex ?? '').replace(/^0x/i, '')
+
+  let sourcePayload: string
+  if (typeof input.sourceCode === 'string') {
+    sourcePayload = input.sourceCode
+  } else {
+    const prepared =
+      input.sanitizeForOklinkWaf !== false ? sanitizeStandardJsonForOklink(input.sourceCode) : input.sourceCode
+    sourcePayload = JSON.stringify(prepared)
+  }
+
+  // Note: Etherscan/OKLink plugin API uses the canonical spelling `constructorArguements`.
+  const submitForm = new URLSearchParams({
+    apikey: input.apiKey ?? 'oklink',
+    module: 'contract',
+    action: 'verifysourcecode',
+    codeformat: codeFormat,
+    sourceCode: sourcePayload,
+    contractaddress: address,
+    contractname: input.contractName,
+    compilerversion: compilerVersion,
+    constructorArguements: ctorNoPrefix,
+    licenseType: input.licenseType ?? '3',
+  })
+
+  const submitRes = await fetchFn(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: submitForm.toString(),
+  })
+  const submitText = await submitRes.text()
+  let submitJson: { status?: string; message?: string; result?: string }
+  try {
+    submitJson = JSON.parse(submitText)
+  } catch {
+    return Object.freeze({
+      verified: false,
+      alreadyVerified: false,
+      status: `HTTP_${submitRes.status}_NON_JSON`,
+      guid: null,
+      explorerUrl,
+      raw: submitText.slice(0, 300),
+    })
+  }
+
+  const submitResult = String(submitJson.result ?? '')
+  if (/already verified/i.test(submitResult)) {
+    return Object.freeze({
+      verified: true,
+      alreadyVerified: true,
+      status: submitResult,
+      guid: address.toLowerCase(),
+      explorerUrl,
+      raw: submitJson,
+    })
+  }
+  if (submitJson.status !== '1' || !submitResult) {
+    return Object.freeze({
+      verified: false,
+      alreadyVerified: false,
+      status: submitResult || submitJson.message || 'SUBMIT_FAILED',
+      guid: null,
+      explorerUrl,
+      raw: submitJson,
+    })
+  }
+
+  const guid = submitResult
+  const maxPolls = input.maxPolls ?? 15
+  const pollIntervalMs = input.pollIntervalMs ?? 3_000
+  let lastRaw: unknown = submitJson
+  let lastStatus = 'Pending in queue'
+
+  for (let i = 0; i < maxPolls; i++) {
+    if (pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs))
+    }
+    // OKLink requires POST for checkverifystatus (GET returns "Parameter guid error.").
+    const pollForm = new URLSearchParams({
+      apikey: input.apiKey ?? 'oklink',
+      module: 'contract',
+      action: 'checkverifystatus',
+      guid,
+    })
+    const pollRes = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: pollForm.toString(),
+    })
+    const pollJson = (await pollRes.json()) as { status?: string; message?: string; result?: string }
+    lastRaw = pollJson
+    lastStatus = String(pollJson.result ?? '')
+    if (/pass - verified|already verified/i.test(lastStatus)) {
+      return Object.freeze({
+        verified: true,
+        alreadyVerified: /already verified/i.test(lastStatus),
+        status: lastStatus,
+        guid,
+        explorerUrl,
+        raw: pollJson,
+      })
+    }
+    if (/fail/i.test(lastStatus)) {
+      return Object.freeze({
+        verified: false,
+        alreadyVerified: false,
+        status: lastStatus,
+        guid,
+        explorerUrl,
+        raw: pollJson,
+      })
+    }
+  }
+
+  return Object.freeze({
+    verified: false,
+    alreadyVerified: false,
+    status: `TIMEOUT (${lastStatus})`,
+    guid,
+    explorerUrl,
+    raw: lastRaw,
+  })
+}
+
+export type VerifyXLayerContractOnSourcifyInput = {
+  readonly contractAddress: Address
+  /** Fully qualified identifier e.g. `src/CleanTokenFactoryV2.sol:CleanTokenV2`. */
+  readonly contractIdentifier: string
+  readonly stdJsonInput: SolcStandardJsonInput
+  /** Compiler version without leading `v`, e.g. `0.8.26+commit.8a97fa7a`. */
+  readonly compilerVersion?: string
+  readonly chainId?: 196 | 1952
+  readonly sourcifyBaseUrl?: string
+  readonly pollIntervalMs?: number
+  readonly maxPolls?: number
+  readonly fetchImpl?: typeof fetch
+}
+
+export type VerifyXLayerContractOnSourcifyResult = Readonly<{
+  verified: boolean
+  alreadyVerified: boolean
+  match: string | null
+  matchId: string | null
+  verificationId: string | null
+  repoUrl: string
+  raw: unknown
+}>
+
+/** Verifies a deployed X Layer contract on Sourcify v2 (`exact_match` / `match`). */
+export async function verifyXLayerContractOnSourcify(
+  input: VerifyXLayerContractOnSourcifyInput,
+): Promise<VerifyXLayerContractOnSourcifyResult> {
+  const fetchFn = input.fetchImpl ?? globalThis.fetch
+  if (typeof fetchFn !== 'function') {
+    throw new Error('fetch is unavailable; provide fetchImpl')
+  }
+  const chainId = input.chainId ?? XLAYER_CHAIN_ID
+  const address = getAddress(input.contractAddress)
+  const baseUrl = (input.sourcifyBaseUrl ?? `https://sourcify.dev/server/v2/verify/${chainId}`).replace(/\/$/, '')
+  const pollBase = baseUrl.replace(new RegExp(`/${chainId}$`), '')
+  const repoUrl = `https://repo.sourcify.dev/${chainId}/${address}`
+  const compilerVersion = (input.compilerVersion ?? XLAYER_CLEAN_TOKEN_V2_COMPILER_VERSION).replace(/^v/i, '')
+
+  const res = await fetchFn(`${baseUrl}/${address}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stdJsonInput: input.stdJsonInput,
+      compilerVersion,
+      contractIdentifier: input.contractIdentifier,
+    }),
+  })
+  const j = (await res.json()) as {
+    verificationId?: string
+    customCode?: string
+    message?: string
+    contract?: { match?: string; matchId?: string }
+  }
+  if (res.status === 409 || j.customCode === 'already_verified') {
+    return Object.freeze({
+      verified: true,
+      alreadyVerified: true,
+      match: 'exact_match',
+      matchId: j.contract?.matchId ?? null,
+      verificationId: null,
+      repoUrl,
+      raw: j,
+    })
+  }
+  if (!res.ok || !j.verificationId) {
+    return Object.freeze({
+      verified: false,
+      alreadyVerified: false,
+      match: null,
+      matchId: null,
+      verificationId: null,
+      repoUrl,
+      raw: j,
+    })
+  }
+
+  const verificationId = j.verificationId
+  const maxPolls = input.maxPolls ?? 15
+  const pollIntervalMs = input.pollIntervalMs ?? 2_000
+  let lastRaw: unknown = j
+
+  for (let i = 0; i < maxPolls; i++) {
+    if (pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs))
+    }
+    const pr = await fetchFn(`${pollBase}/${verificationId}`)
+    const pj = (await pr.json()) as {
+      isJobCompleted?: boolean
+      contract?: { match?: string | null; matchId?: string | null }
+      error?: { customCode?: string } | null
+    }
+    lastRaw = pj
+    if (pj.isJobCompleted) {
+      if (pj.error?.customCode === 'already_verified') {
+        return Object.freeze({
+          verified: true,
+          alreadyVerified: true,
+          match: 'exact_match',
+          matchId: pj.contract?.matchId ?? null,
+          verificationId,
+          repoUrl,
+          raw: pj,
+        })
+      }
+      const match = pj.contract?.match ?? null
+      return Object.freeze({
+        verified: match === 'exact_match' || match === 'match',
+        alreadyVerified: false,
+        match,
+        matchId: pj.contract?.matchId ?? null,
+        verificationId,
+        repoUrl,
+        raw: pj,
+      })
+    }
+  }
+
+  return Object.freeze({
+    verified: false,
+    alreadyVerified: false,
+    match: null,
+    matchId: null,
+    verificationId,
+    repoUrl,
+    raw: lastRaw,
   })
 }
