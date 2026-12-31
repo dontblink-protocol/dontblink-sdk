@@ -15,5 +15,6 @@
   "keywords": ["dontblink", "robinhood-chain", "launchpad", "erc20", "uniswap-v3"],
   "license": "BUSL-1.1",
   "peerDependencies": { "viem": "^2.0.0" },
-  "devDependencies": { "typescript": "^5.9.0", "viem": "^2.0.0" }
+  "devDependencies": { "typescript": "^5.9.0", "viem": "^2.0.0" },
+  "overrides": { "ws": "^8.23.4" }
 }
