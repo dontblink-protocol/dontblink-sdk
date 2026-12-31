@@ -114,6 +114,9 @@ export const XLAYER_TOKEN_ASSETS = Object.freeze({
   }),
 })
 
+export const XLAYER_OFFICIAL_WEBSITE = 'https://dontblink.community' as const
+export const XLAYER_OFFICIAL_X = 'https://x.com/dontblink_cto?s=11' as const
+
 export const XLAYER_V2_DEFAULT_INITIAL_FDV_WOKB = 300n * 10n ** 18n
 
 export const QUANTUM_CHARTER_TYPEHASH = keccak256(
@@ -773,10 +776,14 @@ export type XLayerErc7572MetadataJsonInput = {
 
 /** Builds an ERC-7572 / Metaplex / X Layer ($XENO & $FADE compatible) metadata JSON object for public HTTPS hosting. */
 export function buildXLayerErc7572MetadataJson(input: XLayerErc7572MetadataJsonInput) {
-  const ext = input.externalUrl ?? input.website ?? 'https://dontblink.fun'
+  const ext = input.externalUrl ?? input.website ?? XLAYER_OFFICIAL_WEBSITE
+  const twitter = input.twitter ?? XLAYER_OFFICIAL_X
   const links: Record<string, string> = {}
   if (input.website ?? ext) links.website = input.website ?? ext
-  if (input.twitter) links.twitter = input.twitter
+  if (twitter) {
+    links.twitter = twitter
+    links.x = twitter
+  }
   if (input.telegram) links.telegram = input.telegram
   return Object.freeze({
     name: input.name,
@@ -786,11 +793,11 @@ export function buildXLayerErc7572MetadataJson(input: XLayerErc7572MetadataJsonI
     external_url: ext,
     external_link: ext,
     website: input.website ?? ext,
-    ...(input.twitter ? { twitter: input.twitter, x: input.twitter } : {}),
+    ...(twitter ? { twitter, x: twitter } : {}),
     ...(input.telegram ? { telegram: input.telegram } : {}),
     links: Object.freeze(links),
     launchpad: 'dontblink',
-    launchpadUrl: 'https://dontblink.fun',
+    launchpadUrl: XLAYER_OFFICIAL_WEBSITE,
   })
 }
 

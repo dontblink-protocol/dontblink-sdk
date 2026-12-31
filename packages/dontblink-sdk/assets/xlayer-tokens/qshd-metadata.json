@@ -3,15 +3,16 @@
   "symbol": "QSHD",
   "description": "Quantum Shield (QSHD) on X Layer (Chain ID 196) — Post-quantum ML-DSA-65 sealed launchpad token with permanent QuantumLpVault, 0% ERC-20 transfer tax, and 0.50% auto buyback-and-burn flywheel.",
   "image": "https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qshd-avatar.png",
-  "external_url": "https://dontblink.fun",
-  "external_link": "https://dontblink.fun",
-  "website": "https://dontblink.fun",
-  "twitter": "https://x.com/dontblink_fun",
-  "x": "https://x.com/dontblink_fun",
+  "external_url": "https://dontblink.community",
+  "external_link": "https://dontblink.community",
+  "website": "https://dontblink.community",
+  "twitter": "https://x.com/dontblink_cto?s=11",
+  "x": "https://x.com/dontblink_cto?s=11",
   "links": {
-    "website": "https://dontblink.fun",
-    "twitter": "https://x.com/dontblink_fun"
+    "website": "https://dontblink.community",
+    "twitter": "https://x.com/dontblink_cto?s=11",
+    "x": "https://x.com/dontblink_cto?s=11"
   },
   "launchpad": "dontblink",
-  "launchpadUrl": "https://dontblink.fun"
+  "launchpadUrl": "https://dontblink.community"
 }

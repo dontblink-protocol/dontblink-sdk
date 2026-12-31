@@ -276,10 +276,13 @@ test('X Layer V2 0-OKB Single-Sided 3-Tranche Curve, Hybrid Seeded LP, and Avata
     symbol: 'QSHD',
     description: 'Quantum Shield on X Layer',
     imageUrl: XLAYER_TOKEN_ASSETS.qshd.imageUrl,
-    website: 'https://dontblink.fun',
-    twitter: 'https://x.com/dontblink_fun',
+    website: 'https://dontblink.community',
+    twitter: 'https://x.com/dontblink_cto?s=11',
   })
   assert.equal(metaJson.image, XLAYER_TOKEN_ASSETS.qshd.imageUrl)
-  assert.equal(metaJson.external_link, 'https://dontblink.fun')
-  assert.equal(metaJson.x, 'https://x.com/dontblink_fun')
+  assert.equal(metaJson.external_link, 'https://dontblink.community')
+  assert.equal(metaJson.launchpadUrl, 'https://dontblink.community')
+  assert.equal(metaJson.twitter, 'https://x.com/dontblink_cto?s=11')
+  assert.equal(metaJson.x, 'https://x.com/dontblink_cto?s=11')
+  assert.equal(metaJson.links.twitter, 'https://x.com/dontblink_cto?s=11')
 })
