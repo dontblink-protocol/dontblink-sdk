@@ -1,0 +1,17 @@
+{
+  "name": "Quantum Fox",
+  "symbol": "QFOX",
+  "description": "Quantum Fox (QFOX) on X Layer (Chain ID 196) — 0-OKB 3-tranche single-sided Uniswap V3 concentrated liquidity curve opening at 300 OKB FDV, sealed on-chain with NIST FIPS-204 ML-DSA-65 post-quantum cryptography, 0% token tax, and 0.50% auto buyback-and-burn flywheel.",
+  "image": "https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qv2-avatar.png",
+  "external_url": "https://dontblink.fun",
+  "external_link": "https://dontblink.fun",
+  "website": "https://dontblink.fun",
+  "twitter": "https://x.com/dontblink_fun",
+  "x": "https://x.com/dontblink_fun",
+  "links": {
+    "website": "https://dontblink.fun",
+    "twitter": "https://x.com/dontblink_fun"
+  },
+  "launchpad": "dontblink",
+  "launchpadUrl": "https://dontblink.fun"
+}
