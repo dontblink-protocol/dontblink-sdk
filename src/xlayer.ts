@@ -98,7 +98,25 @@ export const XLAYER_MAINNET196_V2_DEPLOYMENTS = Object.freeze({
   liveV2ProofPoolQfox: '0x48421fa9D218b518c22166424E71b8A383dcc122' as Address,
 })
 
-/** Default public HTTPS avatar PNG & ERC-7572 metadata JSON URLs for X Layer V2 launches. */
+/** Live deployed 60-OKB Inner Bonding Curve + Atomic V3 Graduation contracts on X Layer Mainnet (Chain ID 196). */
+export const XLAYER_MAINNET196_CURVE60_DEPLOYMENTS = Object.freeze({
+  chainId: XLAYER_CHAIN_ID,
+  create2Deployer: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as Address,
+  QuantumBondingCurve60: '0xeD13220d404Df9CC1964c6D6BA8ebfE3D865cD4E' as Address,
+  CleanTokenFactoryV2: XLAYER_MAINNET196_V2_DEPLOYMENTS.CleanTokenFactoryV2,
+  QuantumVerifier: XLAYER_MAINNET196_V1_DEPLOYMENTS.QuantumVerifier,
+  QuantumLpVault: XLAYER_MAINNET196_V1_DEPLOYMENTS.QuantumLpVault,
+  liveCurve60TokenQ60: '0x7d85C6721f8865151E4644Dfb07494feC291F204' as Address,
+})
+
+export const XLAYER_CURVE60_GRADUATION_OKB = 60n * 10n ** 18n
+export const XLAYER_CURVE60_VIRTUAL_OKB = 20n * 10n ** 18n
+export const XLAYER_CURVE60_SALE_SUPPLY = 800_000_000n * 10n ** 18n
+export const XLAYER_CURVE60_LP_RESERVE_SUPPLY = 200_000_000n * 10n ** 18n
+export const XLAYER_CURVE60_TRADE_FEE_BPS = 100 as const
+export const XLAYER_CURVE60_GRADUATION_FEE_BPS = 0 as const
+
+/** Default public HTTPS avatar PNG & ERC-7572 metadata JSON URLs for X Layer V2 & Curve60 launches. */
 export const XLAYER_TOKEN_ASSETS = Object.freeze({
   qv2: Object.freeze({
     imageUrl:
@@ -111,6 +129,12 @@ export const XLAYER_TOKEN_ASSETS = Object.freeze({
       'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qshd-avatar.png',
     contractURI:
       'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qshd-metadata.json',
+  }),
+  q60: Object.freeze({
+    imageUrl:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qcurve60-avatar.png',
+    contractURI:
+      'https://raw.githubusercontent.com/wosh1xxs/dontblink-sdk/feat/xlayer-quantum-launchpad/packages/dontblink-sdk/assets/xlayer-tokens/qcurve60-metadata.json',
   }),
 })
 
@@ -162,6 +186,21 @@ export const xlayerCleanTokenV2Abi = parseAbi([
 export const xlayerGenesisBundleRouterV2Abi = parseAbi([
   'function predictBundleCandidateToken(address caller,string name,string symbol,(string imageUrl,string contractURI,string description) meta,bytes32 userSalt,uint256 attempt) view returns (address)',
   'function launchSingleSidedQuantumCurve((string name,string symbol,bytes32 salt,(string imageUrl,string contractURI,string description) meta,address inputQuoteToken,uint24 feeTier,uint256 initialFdvQuoteWei,uint160 customInitialSqrtPriceX96,uint256 curveSupplyWei,uint256 lpQuoteAmount,int24 customBidTickLower,int24 customBidTickUpper,uint256 initialBuyQuoteAmount,uint256 minInitialBuyTokensOut,address initialBuyRecipient,uint16 maxInsiderBps,bool requireOfficialGreenBadge,bool allowClassicalUnsealed,bytes32 subLaunchpadId,address refHead,uint256 deadline) p,(address recipient,uint256 amount,uint64 lockUntilUnix,uint8 role)[] allocations,bytes pqPubKey,bytes pqSignature) payable returns ((address token,address pool,address[3] lpVaults,uint256[3] lpTokenIds,address quoteLpVault,uint256 quoteLpTokenId,uint256 quoteLpUsedWei,int24 tickStart,uint256 initialBuyTokensOut,uint256 timelockExemptTokens,uint16 unlockedInsiderBps,uint16 totalOutsidePoolBps,bool officialGreenBadge,bytes32 pqPubKeyHash))',
+])
+
+export const xlayerQuantumBondingCurve60Abi = parseAbi([
+  'function predictCurveTokenAddress(address caller,string name,string symbol,(string imageUrl,string contractURI,string description) meta,bytes32 userSalt) view returns (address)',
+  'function computeCurveCharterDigest(string name,string symbol,bytes32 userSalt) view returns (bytes32)',
+  'function createCurveToken((string name,string symbol,bytes32 salt,(string imageUrl,string contractURI,string description) meta,address creatorFeeRecipient,uint256 minInitialTokensOut,address initialBuyRecipient,bool requireQuantumSeal) p,bytes mlDsaPubKey,bytes mlDsaSignature) payable returns (address token,uint256 initialTokensOut)',
+  'function buy(address token,uint256 minTokensOut,address recipient) payable returns (uint256 tokensOut)',
+  'function sell(address token,uint256 tokensIn,uint256 minOkbOut,address recipient) returns (uint256 netOkbOut)',
+  'function claimFees() returns (uint256 amount)',
+  'function claimFeesTo(address recipient) returns (uint256 amount)',
+  'function quoteBuy(address token,uint256 grossOkbIn) view returns (uint256 tokensOut,uint256 grossOkbUsed,uint256 feeOkb,uint256 refundOkb,bool willGraduate)',
+  'function quoteSell(address token,uint256 tokensIn) view returns (uint256 netOkbOut,uint256 grossOkbOut,uint256 feeOkb)',
+  'function getCurveDashboard(address token) view returns ((address token,address creator,address creatorFeeRecipient,bool exists,bool graduated,bool pqSealed,bytes32 pqPubKeyHash,uint256 realOkb,uint256 graduationOkb,uint256 progressBps,uint256 tokensSold,uint256 tokensRemaining,uint256 currentPriceWei,uint256 currentFdvOkbWei,uint256 totalVolumeOkb,uint256 tradeCount,uint64 createdAt,uint64 graduatedAt,address graduatedPool,uint24 graduatedFeeTier,address lpVault,uint256 lpTokenId))',
+  'function allTokensLength() view returns (uint256)',
+  'function allTokens(uint256 index) view returns (address)',
 ])
 
 export const xlayerIdoHubV1Abi = parseAbi([
@@ -1021,6 +1060,218 @@ export function buildXLayerSingleSidedQuantumCurveTx(input: XLayerSingleSidedCur
     value: payNative ? lpQuoteAmount + buyQuote : 0n,
     functionName: 'launchSingleSidedQuantumCurve',
     summary: `XLayer GenesisBundleRouterV2.launchSingleSidedQuantumCurve(${input.symbol}, lpQuote=${lpQuoteAmount}, fdv=${initialFdvQuoteWei})`,
+  })
+}
+
+// ---------------------------------------------------------------- QuantumBondingCurve60 (60-OKB Inner Curve) Builders
+
+export function predictXLayerCurve60TokenAddress(input: {
+  caller: Address
+  name: string
+  symbol: string
+  meta: XLayerTokenMetadataInput
+  userSalt: Hash
+  cleanTokenFactoryV2?: Address
+  curve60Address?: Address
+  cleanTokenV2CreationCode?: Hex
+  tokenInitCodeHash?: Hash
+  totalSupplyWei?: bigint
+}) {
+  const caller = getAddress(input.caller)
+  const cleanTokenFactoryV2 = getAddress(
+    input.cleanTokenFactoryV2 ?? XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.CleanTokenFactoryV2,
+  )
+  const curve60Address = getAddress(
+    input.curve60Address ?? XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60,
+  )
+  if (!isBytes32Hex(input.userSalt)) throw new Error('userSalt must be 32-byte 0x hex')
+
+  let tokenInitCodeHash: Hash
+  if (input.tokenInitCodeHash) {
+    tokenInitCodeHash = input.tokenInitCodeHash
+  } else if (input.cleanTokenV2CreationCode) {
+    const ctor = encodeAbiParameters(
+      [
+        { type: 'string' },
+        { type: 'string' },
+        { type: 'uint256' },
+        { type: 'address' },
+        {
+          type: 'tuple',
+          components: [
+            { name: 'imageUrl', type: 'string' },
+            { name: 'contractURI', type: 'string' },
+            { name: 'description', type: 'string' },
+          ],
+        },
+      ],
+      [input.name, input.symbol, input.totalSupplyWei ?? XLAYER_CLEAN_TOKEN_TOTAL_SUPPLY, curve60Address, input.meta],
+    )
+    tokenInitCodeHash = keccak256(concatHex([input.cleanTokenV2CreationCode, ctor]))
+  } else {
+    throw new Error('Provide either cleanTokenV2CreationCode or tokenInitCodeHash')
+  }
+
+  const curveSalt = keccak256(
+    encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }], [caller, input.userSalt]),
+  )
+  const factoryCreate2Salt = keccak256(
+    encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }], [curve60Address, curveSalt]),
+  )
+  const raw = keccak256(concatHex(['0xff', cleanTokenFactoryV2, factoryCreate2Salt, tokenInitCodeHash]))
+  return Object.freeze({
+    predictedTokenAddress: getAddress(`0x${raw.slice(26)}`),
+    curveSalt,
+    factoryCreate2Salt,
+    tokenInitCodeHash,
+  })
+}
+
+export type XLayerCurve60CreateInput = {
+  curve60Address?: Address
+  chainId?: 196 | 1952
+  name: string
+  symbol: string
+  salt: Hash
+  imageUrl?: string
+  contractUri?: string
+  description?: string
+  meta?: XLayerTokenMetadataInput
+  creatorFeeRecipient?: Address
+  initialBuyOkbWei?: bigint
+  minInitialTokensOut?: bigint
+  initialBuyRecipient?: Address
+  requireQuantumSeal?: boolean
+  pqPubKey?: Hex
+  pqSignature?: Hex
+}
+
+/** Builds an unsigned `QuantumBondingCurve60.createCurveToken` tx (0 OKB upfront or atomic first buy). */
+export function buildXLayerCurve60CreateTx(input: XLayerCurve60CreateInput): XLayerUnsignedTx {
+  assertNoSecrets(input)
+  if (!isBytes32Hex(input.salt)) throw new Error('salt must be 32-byte 0x hex')
+  const initialBuyOkbWei = input.initialBuyOkbWei ?? 0n
+  const minInitialTokensOut = input.minInitialTokensOut ?? 0n
+  if (initialBuyOkbWei > 0n && minInitialTokensOut <= 0n) {
+    throw new Error('Zero-slippage initial buy forbidden: minInitialTokensOut must be strictly > 0n')
+  }
+
+  const requireQuantumSeal = input.requireQuantumSeal ?? Boolean(input.pqPubKey || input.pqSignature)
+  let pk: Hex = '0x'
+  let sig: Hex = '0x'
+  if (requireQuantumSeal || input.pqPubKey || input.pqSignature) {
+    if (!input.pqPubKey || !input.pqSignature) {
+      throw new Error('ML-DSA-65 pqPubKey and pqSignature are required when requireQuantumSeal=true')
+    }
+    pk = assertHexBytes(input.pqPubKey, XLAYER_ML_DSA_65_PUBKEY_BYTES, 'pqPubKey')
+    sig = assertHexBytes(input.pqSignature, XLAYER_ML_DSA_65_SIG_BYTES, 'pqSignature')
+  }
+
+  const meta: XLayerTokenMetadataInput = input.meta ?? {
+    imageUrl: input.imageUrl ?? XLAYER_TOKEN_ASSETS.q60.imageUrl,
+    contractURI: input.contractUri ?? XLAYER_TOKEN_ASSETS.q60.contractURI,
+    description: input.description ?? `${input.name} (${input.symbol}) on X Layer 60-OKB Quantum Bonding Curve`,
+  }
+
+  const chainId = input.chainId ?? XLAYER_CHAIN_ID
+  const to = getAddress(input.curve60Address ?? XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  const data = encodeFunctionData({
+    abi: xlayerQuantumBondingCurve60Abi,
+    functionName: 'createCurveToken',
+    args: [
+      {
+        name: input.name,
+        symbol: input.symbol,
+        salt: input.salt,
+        meta,
+        creatorFeeRecipient: input.creatorFeeRecipient ? getAddress(input.creatorFeeRecipient) : ZERO,
+        minInitialTokensOut,
+        initialBuyRecipient: input.initialBuyRecipient ? getAddress(input.initialBuyRecipient) : ZERO,
+        requireQuantumSeal,
+      },
+      pk,
+      sig,
+    ],
+  })
+
+  return Object.freeze({
+    kind: 'evm-unsigned-tx' as const,
+    unsignedOnly: true as const,
+    chain: `eip155:${chainId}`,
+    chainId,
+    to,
+    data,
+    value: initialBuyOkbWei,
+    functionName: 'createCurveToken',
+    summary: `XLayer QuantumBondingCurve60.createCurveToken(${input.symbol}, pqSealed=${requireQuantumSeal}, firstBuyWei=${initialBuyOkbWei})`,
+  })
+}
+
+/** Builds an unsigned `QuantumBondingCurve60.buy` tx with mandatory non-zero `minTokensOut`. */
+export function buildXLayerCurve60BuyTx(input: {
+  token: Address
+  okbInWei: bigint
+  minTokensOut: bigint
+  recipient?: Address
+  curve60Address?: Address
+  chainId?: 196 | 1952
+}): XLayerUnsignedTx {
+  assertNoSecrets(input)
+  if (input.okbInWei <= 0n) throw new Error('okbInWei must be strictly > 0n')
+  if (input.minTokensOut <= 0n) throw new Error('Zero-slippage buy forbidden: minTokensOut must be strictly > 0n')
+  const chainId = input.chainId ?? XLAYER_CHAIN_ID
+  const to = getAddress(input.curve60Address ?? XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  const token = getAddress(input.token)
+  const recipient = input.recipient ? getAddress(input.recipient) : ZERO
+  const data = encodeFunctionData({
+    abi: xlayerQuantumBondingCurve60Abi,
+    functionName: 'buy',
+    args: [token, input.minTokensOut, recipient],
+  })
+  return Object.freeze({
+    kind: 'evm-unsigned-tx' as const,
+    unsignedOnly: true as const,
+    chain: `eip155:${chainId}`,
+    chainId,
+    to,
+    data,
+    value: input.okbInWei,
+    functionName: 'buy',
+    summary: `XLayer QuantumBondingCurve60.buy(${token}, value=${input.okbInWei}, minOut=${input.minTokensOut})`,
+  })
+}
+
+/** Builds an unsigned `QuantumBondingCurve60.sell` tx with mandatory non-zero `minOkbOut`. */
+export function buildXLayerCurve60SellTx(input: {
+  token: Address
+  tokensInWei: bigint
+  minOkbOut: bigint
+  recipient?: Address
+  curve60Address?: Address
+  chainId?: 196 | 1952
+}): XLayerUnsignedTx {
+  assertNoSecrets(input)
+  if (input.tokensInWei <= 0n) throw new Error('tokensInWei must be strictly > 0n')
+  if (input.minOkbOut <= 0n) throw new Error('Zero-slippage sell forbidden: minOkbOut must be strictly > 0n')
+  const chainId = input.chainId ?? XLAYER_CHAIN_ID
+  const to = getAddress(input.curve60Address ?? XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  const token = getAddress(input.token)
+  const recipient = input.recipient ? getAddress(input.recipient) : ZERO
+  const data = encodeFunctionData({
+    abi: xlayerQuantumBondingCurve60Abi,
+    functionName: 'sell',
+    args: [token, input.tokensInWei, input.minOkbOut, recipient],
+  })
+  return Object.freeze({
+    kind: 'evm-unsigned-tx' as const,
+    unsignedOnly: true as const,
+    chain: `eip155:${chainId}`,
+    chainId,
+    to,
+    data,
+    value: 0n,
+    functionName: 'sell',
+    summary: `XLayer QuantumBondingCurve60.sell(${token}, tokensIn=${input.tokensInWei}, minOkbOut=${input.minOkbOut})`,
   })
 }
 

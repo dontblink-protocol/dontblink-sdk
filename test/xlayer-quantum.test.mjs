@@ -9,6 +9,10 @@ import {
   XLAYER_CANONICAL_ADDRESSES_196,
   XLAYER_MAINNET196_V1_DEPLOYMENTS,
   XLAYER_MAINNET196_V2_DEPLOYMENTS,
+  XLAYER_MAINNET196_CURVE60_DEPLOYMENTS,
+  XLAYER_CURVE60_GRADUATION_OKB,
+  XLAYER_CURVE60_TRADE_FEE_BPS,
+  XLAYER_CURVE60_GRADUATION_FEE_BPS,
   XLAYER_TOKEN_ASSETS,
   XLAYER_OKLINK_VERIFY_API_URL,
   XLAYER_SOURCIFY_V2_VERIFY_BASE_URL,
@@ -27,16 +31,21 @@ import {
   verifyXLayerContractOnSourcify,
   predictXLayerModeBTokenAddress,
   predictXLayerModeBV2TokenAddress,
+  predictXLayerCurve60TokenAddress,
   mineXLayerVanitySalt,
   validateQuantumBirthCertificateV1,
   buildXLayerErc7572MetadataJson,
   buildXLayerAtomicGenesisLaunchTx,
   buildXLayerQuantumGenesisLaunchTx,
   buildXLayerSingleSidedQuantumCurveTx,
+  buildXLayerCurve60CreateTx,
+  buildXLayerCurve60BuyTx,
+  buildXLayerCurve60SellTx,
   buildXLayerExecuteFlywheelTx,
   buildXLayerRotateBeneficiaryWithPqTx,
   xlayerGenesisBundleRouterV1Abi,
   xlayerGenesisBundleRouterV2Abi,
+  xlayerQuantumBondingCurve60Abi,
   xlayerQuantumLpVaultV1Abi,
 } from '../dist/index.js'
 
@@ -387,4 +396,90 @@ test('X Layer OKLink + Sourcify verification helpers encode CleanTokenV2 args, s
   assert.equal(sRes.verified, true)
   assert.equal(sRes.match, 'exact_match')
   assert.equal(sRes.matchId, '64507354')
+})
+
+test('X Layer QuantumBondingCurve60 (60-OKB inner curve) constants, predictor, and create/buy/sell unsigned builders', () => {
+  assert.equal(XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60, '0xeD13220d404Df9CC1964c6D6BA8ebfE3D865cD4E')
+  assert.equal(XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.liveCurve60TokenQ60, '0x7d85C6721f8865151E4644Dfb07494feC291F204')
+  assert.equal(XLAYER_CURVE60_GRADUATION_OKB, 60n * E18)
+  assert.equal(XLAYER_CURVE60_TRADE_FEE_BPS, 100)
+  assert.equal(XLAYER_CURVE60_GRADUATION_FEE_BPS, 0)
+  assert.ok(XLAYER_TOKEN_ASSETS.q60.imageUrl.endsWith('/qcurve60-avatar.png'))
+  assert.ok(XLAYER_TOKEN_ASSETS.q60.contractURI.endsWith('/qcurve60-metadata.json'))
+
+  const pred = predictXLayerCurve60TokenAddress({
+    caller: CALLER,
+    name: 'Quantum Ignition',
+    symbol: 'Q60',
+    meta: {
+      imageUrl: XLAYER_TOKEN_ASSETS.q60.imageUrl,
+      contractURI: XLAYER_TOKEN_ASSETS.q60.contractURI,
+      description: 'Q60 curve token',
+    },
+    userSalt: SALT_1,
+    tokenInitCodeHash: keccak256(stringToHex('q60-init')),
+  })
+  assert.match(pred.predictedTokenAddress, /^0x[0-9a-fA-F]{40}$/)
+
+  const createTx = buildXLayerCurve60CreateTx({
+    name: 'Quantum Ignition',
+    symbol: 'Q60',
+    salt: SALT_1,
+    creatorFeeRecipient: CALLER,
+    requireQuantumSeal: true,
+    pqPubKey: PK_1952,
+    pqSignature: SIG_3309,
+  })
+  assert.equal(createTx.to, XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  assert.equal(createTx.value, 0n)
+  const decCreate = decodeFunctionData({ abi: xlayerQuantumBondingCurve60Abi, data: createTx.data })
+  assert.equal(decCreate.functionName, 'createCurveToken')
+  assert.equal(decCreate.args[0].meta.imageUrl, XLAYER_TOKEN_ASSETS.q60.imageUrl)
+  assert.equal(decCreate.args[0].requireQuantumSeal, true)
+
+  const buyTx = buildXLayerCurve60BuyTx({
+    token: XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.liveCurve60TokenQ60,
+    okbInWei: 500_000_000_000_000n,
+    minTokensOut: 20_000n * E18,
+    recipient: CALLER,
+  })
+  assert.equal(buyTx.to, XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  assert.equal(buyTx.value, 500_000_000_000_000n)
+  assert.equal(decodeFunctionData({ abi: xlayerQuantumBondingCurve60Abi, data: buyTx.data }).functionName, 'buy')
+
+  const sellTx = buildXLayerCurve60SellTx({
+    token: XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.liveCurve60TokenQ60,
+    tokensInWei: 10_000n * E18,
+    minOkbOut: 100_000_000_000_000n,
+    recipient: CALLER,
+  })
+  assert.equal(sellTx.to, XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.QuantumBondingCurve60)
+  assert.equal(sellTx.value, 0n)
+  assert.equal(decodeFunctionData({ abi: xlayerQuantumBondingCurve60Abi, data: sellTx.data }).functionName, 'sell')
+
+  // Rejects zero-slippage buy, sell, and initial buy
+  assert.throws(() =>
+    buildXLayerCurve60BuyTx({
+      token: XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.liveCurve60TokenQ60,
+      okbInWei: E18,
+      minTokensOut: 0n,
+    }),
+  )
+  assert.throws(() =>
+    buildXLayerCurve60SellTx({
+      token: XLAYER_MAINNET196_CURVE60_DEPLOYMENTS.liveCurve60TokenQ60,
+      tokensInWei: E18,
+      minOkbOut: 0n,
+    }),
+  )
+  assert.throws(() =>
+    buildXLayerCurve60CreateTx({
+      name: 'ZeroSlip',
+      symbol: 'ZS',
+      salt: SALT_1,
+      initialBuyOkbWei: E18,
+      minInitialTokensOut: 0n,
+      requireQuantumSeal: false,
+    }),
+  )
 })
